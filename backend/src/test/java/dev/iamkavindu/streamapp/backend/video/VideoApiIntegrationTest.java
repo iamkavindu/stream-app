@@ -3,16 +3,23 @@ package dev.iamkavindu.streamapp.backend.video;
 import dev.iamkavindu.streamapp.backend.support.IntegrationTest;
 import dev.iamkavindu.streamapp.backend.support.TestData;
 import dev.iamkavindu.streamapp.backend.video.model.VideoStatus;
+import org.jooq.DSLContext;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.ResultActions;
 import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import java.time.Duration;
+import java.time.OffsetDateTime;
+import java.util.HexFormat;
 import java.util.UUID;
 
+import static dev.iamkavindu.streamapp.backend.jooq.tables.ProcessingOutbox.PROCESSING_OUTBOX;
+import static dev.iamkavindu.streamapp.backend.jooq.tables.Videos.VIDEOS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -31,6 +38,9 @@ class VideoApiIntegrationTest {
 
     @Autowired
     S3Client s3Client;
+
+    @Autowired
+    DSLContext dsl;
 
     @Test
     void createSignedUpload_returns201() throws Exception {
@@ -144,5 +154,84 @@ class VideoApiIntegrationTest {
         mockMvc.perform(post("/api/v1/videos/{uploadId}/upload-url", uploadId))
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.type").value("https://stream-app.dev/problems/upload-not-retryable"));
+    }
+
+    private UUID expiredUpload(String sha) {
+        var uploadId = UUID.randomUUID();
+        videoRepository.createPendingUploadEntry(uploadId, "original.mp4", HexFormat.of().parseHex(sha));
+        dsl.update(VIDEOS).set(VIDEOS.UPDATED_AT, OffsetDateTime.now().minusHours(1))
+                .where(VIDEOS.UPLOAD_ID.eq(uploadId)).execute();
+        videoRepository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
+        assertThat(videoRepository.findAttempts(uploadId).getFirst().stage()).isEqualTo("UPLOAD_EXPIRED");
+        return uploadId;
+    }
+
+    private ResultActions register(String sha) throws Exception {
+        return mockMvc.perform(post("/api/v1/videos").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"fileName":"renamed.mp4","sha256Hex":"%s"}
+                        """.formatted(sha)));
+    }
+
+    @Test
+    void registeringAnExpiredFileReopensTheSameUploadOnce() throws Exception {
+        var sha = TestData.uniqueShaHex();
+        var uploadId = expiredUpload(sha);
+
+        register(sha).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.uploadId").value(uploadId.toString()))
+                .andExpect(jsonPath("$.fileName").value("original.mp4"))
+                .andExpect(jsonPath("$.signedUrl").isString());
+
+        assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status())
+                .isEqualTo(VideoStatus.AWAITING_UPLOAD);
+        assertThat(videoRepository.findAttempts(uploadId)).singleElement().satisfies(attempt -> {
+            assertThat(attempt.stage()).isEqualTo("AWAITING_UPLOAD");
+            assertThat(attempt.completedAt()).isNull();
+            assertThat(attempt.failureCode()).isNull();
+            assertThat(attempt.failureDetail()).isNull();
+        });
+        videoRepository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
+        assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status())
+                .isEqualTo(VideoStatus.AWAITING_UPLOAD);
+        register(sha).andExpect(status().isConflict());
+    }
+
+    @Test
+    void registeringAnExpiredFileThatArrivedStartsProcessing() throws Exception {
+        var sha = TestData.uniqueShaHex();
+        var uploadId = expiredUpload(sha);
+        s3Client.putObject(b -> b.bucket("streamapp-uploads").key(uploadId + "/original.mp4"),
+                RequestBody.fromString("received"));
+
+        register(sha).andExpect(status().isCreated())
+                .andExpect(jsonPath("$.uploadId").value(uploadId.toString()))
+                .andExpect(jsonPath("$.signedUrl").doesNotExist());
+
+        assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status())
+                .isEqualTo(VideoStatus.TRANSCODING_IN_PROGRESS);
+        assertThat(dsl.deleteFrom(PROCESSING_OUTBOX).where(PROCESSING_OUTBOX.UPLOAD_ID.eq(uploadId)).execute())
+                .isOne();
+    }
+
+    @Test
+    void retryUpload_reopensAnExpiredUpload() throws Exception {
+        var uploadId = expiredUpload(TestData.uniqueShaHex());
+        mockMvc.perform(post("/api/v1/videos/{uploadId}/upload-url", uploadId))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.sourceReceived").value(false))
+                .andExpect(jsonPath("$.signedUrl").isString());
+        assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status())
+                .isEqualTo(VideoStatus.AWAITING_UPLOAD);
+    }
+
+    @Test
+    void registeringAFileWhoseProcessingFailedIsStillADuplicate() throws Exception {
+        var sha = TestData.uniqueShaHex();
+        var uploadId = UUID.randomUUID();
+        videoRepository.createPendingUploadEntry(uploadId, "failed.mp4", HexFormat.of().parseHex(sha));
+        videoRepository.completeTranscode(uploadId, VideoStatus.FAILED);
+        register(sha).andExpect(status().isConflict());
+        assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status()).isEqualTo(VideoStatus.FAILED);
     }
 }

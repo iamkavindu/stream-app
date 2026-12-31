@@ -154,6 +154,18 @@ describe('useUploadQueue', () => {
     expect(queue.items.value[0]?.uploadProgress).toBe(100)
   })
 
+  it('completes without a PUT when registration finds the file already received', async () => {
+    const received = { uploadId: 'expired-id', signedUrl: null, fileName: 'demo.mp4' }
+    vi.mocked(sha256Hex).mockResolvedValue('digest')
+    vi.mocked(createSignedUpload).mockResolvedValue(received)
+    const queue = useUploadQueue()
+    queue.addFile(new File(['video'], 'demo.mp4'))
+    await vi.waitFor(() => expect(queue.items.value[0]?.phase).toBe('complete'))
+    expect(putFileWithProgress).not.toHaveBeenCalled()
+    expect(queue.items.value[0]?.result).toEqual(received)
+    expect(queue.items.value[0]?.uploadProgress).toBe(100)
+  })
+
   it('retains identity after renewal errors and prevents overlapping retries', async () => {
     const signed = { uploadId: 'retained-id', signedUrl: 'original-url', fileName: 'demo.mp4' }
     vi.mocked(sha256Hex).mockResolvedValue('digest')
