@@ -23,6 +23,7 @@ import tools.jackson.databind.ObjectMapper;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneId;
+import java.util.HexFormat;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -62,7 +63,7 @@ class VideoServiceUnitTest {
 
     @Test
     void createSignedUploadUrl_returnsPresignedUrl() {
-        when(s3Service.createSignedPutUrl(any(), eq("demo.mp4"))).thenReturn("http://floci/signed");
+        when(s3Service.createSignedPutUrl(any(), eq("demo.mp4"), eq(HexFormat.of().parseHex(TestData.VALID_SHA256_HEX)))).thenReturn("http://floci/signed");
 
         var result = videoService.createSignedUploadUrl("demo.mp4", TestData.VALID_SHA256_HEX);
 
@@ -80,7 +81,7 @@ class VideoServiceUnitTest {
         assertThatThrownBy(() -> videoService.createSignedUploadUrl("demo.mp4", TestData.VALID_SHA256_HEX))
                 .isInstanceOf(DuplicateVideoUploadException.class);
 
-        verify(s3Service, never()).createSignedPutUrl(any(), any());
+        verify(s3Service, never()).createSignedPutUrl(any(), any(), any());
     }
 
     @Test
@@ -209,7 +210,9 @@ class VideoServiceUnitTest {
         var uploadId = UUID.randomUUID();
         when(videoRepository.findByUploadIdForUpdate(uploadId))
                 .thenReturn(Optional.of(videoRecord(uploadId, VideoStatus.AWAITING_UPLOAD)));
-        when(s3Service.createSignedPutUrl(uploadId, "demo.mp4")).thenReturn("fresh-url");
+        var hash = TestData.uniqueShaBytes();
+        when(videoRepository.findSha256(uploadId)).thenReturn(hash);
+        when(s3Service.createSignedPutUrl(uploadId, "demo.mp4", hash)).thenReturn("fresh-url");
 
         var result = videoService.retryUpload(uploadId);
 
@@ -232,7 +235,7 @@ class VideoServiceUnitTest {
         assertThat(result.sourceReceived()).isTrue();
         assertThat(result.signedUrl()).isNull();
         verify(videoRepository).startReceivedUpload(eq(uploadId), any());
-        verify(s3Service, never()).createSignedPutUrl(any(), any());
+        verify(s3Service, never()).createSignedPutUrl(any(), any(), any());
     }
 
     @Test
@@ -264,7 +267,7 @@ class VideoServiceUnitTest {
         when(s3Service.uploadSourceExists(uploadId, "demo.mp4"))
                 .thenThrow(new IllegalStateException("storage unavailable"));
         assertThatThrownBy(() -> videoService.retryUpload(uploadId)).isInstanceOf(IllegalStateException.class);
-        verify(s3Service, never()).createSignedPutUrl(any(), any());
+        verify(s3Service, never()).createSignedPutUrl(any(), any(), any());
         verify(videoRepository, never()).refreshAwaitingUpload(any());
     }
 

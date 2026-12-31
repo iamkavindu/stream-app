@@ -42,7 +42,7 @@ describe('useUploadQueue', () => {
 
     vi.mocked(sha256Hex).mockResolvedValue('deadbeef')
     vi.mocked(createSignedUpload).mockResolvedValue(signed)
-    vi.mocked(putFileWithProgress).mockImplementation(async (_url, _file, onProgress) => {
+    vi.mocked(putFileWithProgress).mockImplementation(async (_url, _file, _sha256, onProgress) => {
       onProgress(100)
     })
 
@@ -114,7 +114,7 @@ describe('useUploadQueue', () => {
         signedUrl: 'http://localhost:4566/object',
         fileName: 'demo.mp4',
       })
-    vi.mocked(putFileWithProgress).mockImplementation(async (_url, _file, onProgress) => {
+    vi.mocked(putFileWithProgress).mockImplementation(async (_url, _file, _sha256, onProgress) => {
       onProgress(100)
     })
 
@@ -153,6 +153,7 @@ describe('useUploadQueue', () => {
     expect(sha256Hex).toHaveBeenCalledTimes(1)
     expect(retryUpload).toHaveBeenCalledWith('same-id')
     expect(vi.mocked(putFileWithProgress).mock.calls[1]?.[0]).toBe('fresh-url')
+    expect(vi.mocked(putFileWithProgress).mock.calls[1]?.[2]).toBe('digest')
     expect(queue.items.value[0]?.result?.uploadId).toBe('same-id')
   })
 

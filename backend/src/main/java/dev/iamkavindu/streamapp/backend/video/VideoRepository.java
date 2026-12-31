@@ -138,6 +138,12 @@ public class VideoRepository {
                 .fetchOptional(this::toVideoRecord);
     }
 
+    public byte[] findSha256(UUID uploadId) {
+        return dsl.select(VIDEOS.SHA256_HASH).from(VIDEOS)
+                .where(VIDEOS.UPLOAD_ID.eq(uploadId))
+                .fetchSingle(VIDEOS.SHA256_HASH);
+    }
+
     /** Locks the upload that reserves this hash, but only if its file was never observed. */
     public Optional<UUID> findUnfinishedUploadForUpdate(byte[] sha256) {
         return dsl.select(VIDEOS.UPLOAD_ID).from(VIDEOS)

@@ -6,6 +6,7 @@ import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.HeadBucketRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -20,7 +21,7 @@ import static org.mockito.Mockito.when;
 
 class S3ServiceUnitTest {
     private final S3Client client = mock(S3Client.class);
-    private final S3Service service = new S3Service(mock(S3Template.class), client);
+    private final S3Service service = new S3Service(mock(S3Template.class), client, mock(S3Presigner.class));
 
     @Test
     void missingKeyIsAbsentOnlyAfterBucketCheckSucceeds() {
