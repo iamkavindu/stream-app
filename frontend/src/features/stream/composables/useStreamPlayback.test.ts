@@ -22,6 +22,7 @@ const baseVideo: VideoRecord = {
   fileName: 'demo.mp4',
   createdAt: '2026-06-27T12:00:00Z',
   updatedAt: '2026-06-27T12:00:00Z',
+  uploadExpired: false,
 }
 
 const wrappers: ReturnType<typeof mount>[] = []

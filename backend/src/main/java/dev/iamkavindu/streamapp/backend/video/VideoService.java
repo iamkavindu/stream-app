@@ -116,9 +116,9 @@ public class VideoService {
 
         var shaHex = HexFormat.of().parseHex(sha256Hex);
 
-        var expired = videoRepository.findExpiredUploadForUpdate(shaHex);
-        if (expired.isPresent()) {
-            var resumed = retryUpload(expired.get());
+        var unfinished = videoRepository.findUnfinishedUploadForUpdate(shaHex);
+        if (unfinished.isPresent()) {
+            var resumed = retryUpload(unfinished.get());
             return new SignedUrlCreatedRecord(resumed.uploadId(), resumed.signedUrl(), resumed.fileName());
         }
 

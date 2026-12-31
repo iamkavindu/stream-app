@@ -5,7 +5,7 @@ import org.jspecify.annotations.Nullable;
 
 import java.util.UUID;
 
-/** signedUrl is absent when an expired upload was resumed and its source had already arrived. */
+/** signedUrl is absent when an unfinished upload was resumed and its source had already arrived. */
 public record SignedUrlCreatedRecord(
         @NonNull UUID uploadId,
         @Nullable String signedUrl,

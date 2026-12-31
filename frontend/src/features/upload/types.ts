@@ -5,7 +5,7 @@ export interface SignedUrlCreateRequest {
 
 export interface SignedUrlCreatedResponse {
   uploadId: string
-  /** Null when the file had already arrived for an expired upload. */
+  /** Null when the file had already arrived for an unfinished upload. */
   signedUrl: string | null
   fileName: string
 }

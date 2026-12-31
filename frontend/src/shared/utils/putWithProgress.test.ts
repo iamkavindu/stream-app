@@ -70,6 +70,15 @@ describe('putFileWithProgress', () => {
     expect(progress).toEqual([50])
   })
 
+  it('treats an existing file as uploaded', async () => {
+    vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
+    const promise = putFileWithProgress('https://s3.example/upload', new File(['video'], 'demo.mp4'), () => {})
+    const xhr = MockXMLHttpRequest.instances[0]
+    xhr!.status = 412
+    xhr?.emit('load')
+    await expect(promise).resolves.toBeUndefined()
+  })
+
   it('rejects when upload returns non-success status', async () => {
     vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
 

@@ -108,7 +108,7 @@ export function useStreamPlayback() {
     libraryRevision++
     if (accepted) {
       videos.value = videos.value.map((video) => video.uploadId === id
-        ? { ...video, status: 'TRANSCODING_IN_PROGRESS' as const } : video)
+        ? { ...video, status: 'TRANSCODING_IN_PROGRESS' as const, uploadExpired: false } : video)
       const selected = videos.value.find((video) => video.uploadId === selectedUploadId.value)
       if (selected?.uploadId === id) void selectVideo(selected)
     }
@@ -125,7 +125,7 @@ export function useStreamPlayback() {
     playerLoading.value = false
 
     if (!isPlayable(video.status)) {
-      playerError.value = playerStatusMessage(video.status)
+      playerError.value = playerStatusMessage(video.status, video.uploadExpired)
       return
     }
 

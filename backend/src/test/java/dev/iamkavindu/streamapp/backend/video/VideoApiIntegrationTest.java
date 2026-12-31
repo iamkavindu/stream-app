@@ -56,22 +56,40 @@ class VideoApiIntegrationTest {
     }
 
     @Test
-    void createSignedUpload_duplicateSha256Returns409() throws Exception {
+    void createSignedUpload_duplicateSha256Returns409OnceReceived() throws Exception {
         var sha = TestData.uniqueShaHex();
-        mockMvc.perform(post("/api/v1/videos")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"fileName":"first.mp4","sha256Hex":"%s"}
-                                """.formatted(sha)))
-                .andExpect(status().isCreated());
-
-        mockMvc.perform(post("/api/v1/videos")
-                        .contentType(MediaType.APPLICATION_JSON)
-                        .content("""
-                                {"fileName":"second.mp4","sha256Hex":"%s"}
-                                """.formatted(sha)))
-                .andExpect(status().isConflict())
+        var uploadId = UUID.randomUUID();
+        videoRepository.createPendingUploadEntry(uploadId, "first.mp4", HexFormat.of().parseHex(sha));
+        videoRepository.updateStatus(uploadId, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS);
+        register(sha).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.type").value("https://stream-app.dev/problems/duplicate-video-upload"));
+        videoRepository.completeTranscode(uploadId, VideoStatus.PLAY_READY);
+        register(sha).andExpect(status().isConflict());
+    }
+
+    @Test
+    void registeringAnUnfinishedFileResumesTheSameUpload() throws Exception {
+        var sha = TestData.uniqueShaHex();
+        var uploadId = UUID.randomUUID();
+        videoRepository.createPendingUploadEntry(uploadId, "original.mp4", HexFormat.of().parseHex(sha));
+        for (int i = 0; i < 2; i++) {
+            register(sha).andExpect(status().isCreated())
+                    .andExpect(jsonPath("$.uploadId").value(uploadId.toString()))
+                    .andExpect(jsonPath("$.fileName").value("original.mp4"))
+                    .andExpect(jsonPath("$.signedUrl").isString());
+        }
+        assertThat(videoRepository.findAttempts(uploadId)).hasSize(1);
+    }
+
+    @Test
+    void listVideos_marksOnlyExpiredUploads() throws Exception {
+        var expired = expiredUpload(TestData.uniqueShaHex());
+        var failed = UUID.randomUUID();
+        videoRepository.createPendingUploadEntry(failed, "failed.mp4", TestData.uniqueShaBytes());
+        videoRepository.completeTranscode(failed, VideoStatus.FAILED);
+        mockMvc.perform(get("/api/v1/videos"))
+                .andExpect(jsonPath("$[?(@.uploadId == '%s')].uploadExpired".formatted(expired)).value(true))
+                .andExpect(jsonPath("$[?(@.uploadId == '%s')].uploadExpired".formatted(failed)).value(false));
     }
 
     @Test
@@ -174,7 +192,7 @@ class VideoApiIntegrationTest {
     }
 
     @Test
-    void registeringAnExpiredFileReopensTheSameUploadOnce() throws Exception {
+    void registeringAnExpiredFileReopensTheSameUpload() throws Exception {
         var sha = TestData.uniqueShaHex();
         var uploadId = expiredUpload(sha);
 
@@ -194,7 +212,6 @@ class VideoApiIntegrationTest {
         videoRepository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
         assertThat(videoRepository.findByUploadId(uploadId).orElseThrow().status())
                 .isEqualTo(VideoStatus.AWAITING_UPLOAD);
-        register(sha).andExpect(status().isConflict());
     }
 
     @Test

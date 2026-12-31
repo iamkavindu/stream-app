@@ -10,6 +10,7 @@ public record VideoRecord(
         @NonNull VideoStatus status,
         @NonNull String fileName,
         @NonNull OffsetDateTime createdAt,
-        @NonNull OffsetDateTime updatedAt
+        @NonNull OffsetDateTime updatedAt,
+        boolean uploadExpired
 ) {
 }

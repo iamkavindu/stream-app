@@ -42,7 +42,7 @@ const cardClass = computed(() => {
 
 const statusHint = computed(() => {
   if (failed.value) {
-    return playerStatusMessage(props.video.status)
+    return playerStatusMessage(props.video.status, props.video.uploadExpired)
   }
   if (inProgress.value) {
     return 'Processing — the library refreshes automatically.'
