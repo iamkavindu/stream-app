@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Recover expired uploads
+
+**Summary:** Let a file whose upload expired be uploaded again, instead of rejecting it as a duplicate forever.
+
+**Changed**
+
+- `VideoService.createSignedUploadUrl`, `VideoRepository.findExpiredUploadForUpdate` — registering the file again resumes the expired upload; `signedUrl` is null if the file had already arrived
+- `VideoService.retryUpload`, `VideoRepository.reopenExpiredUpload` — transfer retry also reopens an expired upload; failed processing is still rejected
+- `useUploadQueue.ts`, `types.ts`, `SignedUrlCreatedRecord` — skip the PUT when there is no signed URL
+- Backend integration and frontend tests; `docs/PROJECT.md`, `docs/BACKLOG.md`
+
+**Validation:** all 113 backend and 106 frontend tests and the frontend build pass. In the running app, an expired upload was registered again, uploaded with curl, and converted by the native Lambda to `PLAY_READY`. The browser upload page was not exercised.
+
+---
+
 ## 2026-12-31 — Limit native worker build threads and memory
 
 **Summary:** Stop the local runner's native Lambda build from running out of memory on a 16 GB machine with many CPU threads.

@@ -119,7 +119,7 @@ SA-006 is partial until PowerShell parity and deployed native retry exhaustion a
 ### Remaining SA-005 slices
 
 - Slice 2: recover lost registration responses using a durable idempotency key, preserving current duplicate-ready-content conflicts.
-- Slice 3: distinguish abandoned/expired transfer sessions from failed processing and recover eligible expired sessions without permanently reserving their hash. Coordinate this contract with SA-008 before resetting terminal states.
+- Slice 3, on `fix/sa-005-expired-uploads`: expired uploads resume on re-registration or transfer retry, reusing the same upload and initial attempt. Failed processing keeps its hash.
 - Do not mark SA-005 complete until these scenarios and the full ambiguous/concurrent PUT acceptance checks pass.
 
 SA-013 retry API/outbox slice: PR #21 ready for review; hosted CI passed 105 backend/37 Lambda tests without skips, frontend and runner checks. End-to-end retry acceptance remains local. Native explicit command identity/replay confirmed by user with unchanged result/artifacts/history; original-notification replay remains unreported.

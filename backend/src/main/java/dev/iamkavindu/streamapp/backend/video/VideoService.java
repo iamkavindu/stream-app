@@ -114,9 +114,15 @@ public class VideoService {
 
     public SignedUrlCreatedRecord createSignedUploadUrl(String fileName, String sha256Hex) {
 
-        var uploadId = UUID.randomUUID();
-
         var shaHex = HexFormat.of().parseHex(sha256Hex);
+
+        var expired = videoRepository.findExpiredUploadForUpdate(shaHex);
+        if (expired.isPresent()) {
+            var resumed = retryUpload(expired.get());
+            return new SignedUrlCreatedRecord(resumed.uploadId(), resumed.signedUrl(), resumed.fileName());
+        }
+
+        var uploadId = UUID.randomUUID();
 
 
 
@@ -144,7 +150,7 @@ public class VideoService {
     public UploadRetryRecord retryUpload(UUID uploadId) {
         var video = videoRepository.findByUploadIdForUpdate(uploadId)
                 .orElseThrow(() -> new VideoNotFoundException(uploadId));
-        if (video.status() == VideoStatus.FAILED) {
+        if (video.status() == VideoStatus.FAILED && !videoRepository.reopenExpiredUpload(uploadId)) {
             throw new UploadNotRetryableException(uploadId, video.status());
         }
         if (video.status() == VideoStatus.PLAY_READY || video.status() == VideoStatus.TRANSCODING_IN_PROGRESS) {

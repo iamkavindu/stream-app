@@ -94,7 +94,7 @@ Feature-based layout under `frontend/src/`:
 1. **Hashing** — SHA-256 via Web Crypto (`shared/utils/sha256.ts`)
 2. **Creating** — `POST /api/v1/videos` for presigned PUT URL
 3. **Uploading** — `PUT` to S3 with byte progress (`putFileWithProgress`)
-4. **Complete** or **Failed** — registration is retained before PUT. After a transfer failure, **Retry** checks the existing upload and obtains a fresh URL without another registration or hash. If the source already arrived, it skips PUT. Failure before a registration response restarts registration, which can then be rejected as a duplicate (SA-005).
+4. **Complete** or **Failed** — registration is retained before PUT. After a transfer failure, **Retry** checks the existing upload and obtains a fresh URL without another registration or hash. If the source already arrived, it skips PUT. Failure before a registration response restarts registration, which is rejected as a duplicate until that upload expires (SA-005).
 
 Uploads run independently so new files can be added while others are in progress. Completed or failed items can be removed from the queue. Queue identity survives retries while this composable remains mounted, but not navigation or refresh (SA-018). Browser PUT sends `If-None-Match: *` to reject writes to an existing source when the emulator supports the condition. `conditionalPresignedPut_preventsOverwriteOnFloci` verifies this and passes on `floci/floci:2.1.0`. Older Floci images had a [conditional-write gap](https://github.com/floci-io/floci/issues/565) fixed in [upstream PR #566](https://github.com/floci-io/floci/pull/566); keep this test as a merge gate against the actual image. Direct clients must send the same header; the signed URL alone does not enforce the condition.
 
@@ -401,6 +401,8 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 
 **Follow-up (client-side):** `PUT` with `If-None-Match: *` and the video bytes to `signedUrl` with appropriate `Content-Type` (e.g. `video/mp4`). See `stream_app-endpoints.http`.
 
+**Registering an expired file again:** if the hash belongs to an upload that expired, the same upload is resumed instead of rejected, following the retry-transfer rules below. The response is still `201`, with the existing `uploadId` and original `fileName`, even if the new request used another name. `signedUrl` is `null` when the file had already arrived; the client then skips the `PUT`.
+
 **Retry transfer** `POST /api/v1/videos/{uploadId}/upload-url` (no body) → `200 OK` (`UploadRetryRecord`):
 
 ```json
@@ -415,7 +417,7 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 - The video row is locked during reconciliation and signing. For `AWAITING_UPLOAD`, HEAD checks the source key. A 404 is accepted as missing only after confirming the bucket is accessible; other storage errors propagate.
 - A missing source receives a new 15-minute URL for the original key; activity (`updated_at`) is refreshed so cleanup does not immediately expire a recently renewed transfer. Identity and unique hash remain unchanged.
 - An existing source returns `sourceReceived: true`, `signedUrl: null`, moves the video to processing, and queues a command for the initial attempt in the same transaction, in case the S3 event was lost. If the event also arrives, the worker's lease and retained result absorb the duplicate. Processing/ready rows also return received without signing. This indicates transfer completion, not playback readiness.
-- Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`. No terminal status is revived. An expired upload also counts as `FAILED` here (see [Known limits](#known-limits)).
+- Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`, unless the upload expired. An expired upload goes back to `AWAITING_UPLOAD` on its initial attempt, clearing the recorded expiry, and then follows the rules above.
 - Browser conditional PUTs guard the HEAD-to-PUT race. A rejected conditional write remains a transfer error; pressing Retry reconciles the source again. Declared checksum and size are not verified (SA-011).
 
 **Retry processing** `POST /api/v1/videos/{uploadId}/processing-retries` (no body) → `202 Accepted` (`ProcessingRetryRecord`):
@@ -458,7 +460,7 @@ Pass `signedUrl` to HLS.js as the manifest source. The manifest references `medi
 
 Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Conflict` (`video-not-ready`) when the video exists but is not `PLAY_READY`.
 
-**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when no upload has been observed within a configurable activity TTL (default 30 minutes). It does not check storage, so an upload whose event was lost is also marked `FAILED`; processing retry can recover it if the source exists. Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
+**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when no upload has been observed within a configurable activity TTL (default 30 minutes). It does not check storage, so an upload whose event was lost is also marked `FAILED`; registering the file again, retrying the transfer, or retrying processing recovers it. Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
 
 | Property | Default | Purpose |
 |----------|---------|---------|
@@ -480,7 +482,7 @@ Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Con
 ## Known limits
 
 - **Slow recovery from stalled processing (SA-015):** a video whose job is lost or keeps failing without a result stays `TRANSCODING_IN_PROGRESS` for up to about three hours, then becomes retryable (see [Stalled processing](#stalled-processing)). A conversion that always exceeds the 300-second Lambda timeout will stall again on every retry.
-- **Expired uploads reserve their hash (SA-005):** if the file never arrived, it cannot be registered again (duplicate), its transfer cannot be renewed (`FAILED`), and processing cannot be retried (no source).
+- **Interrupted uploads block re-registration until they expire (SA-005):** if the client loses the upload ID, for example after a refresh, registering the same file returns a duplicate error for up to about 35 minutes. Uploads that failed before attempt history existed (`LEGACY_FAILURE_UNKNOWN`) are not recognized as expired.
 - **Public local streams:** generated HLS files are readable without signing in local development. See [HLS playback and segment auth](#hls-playback-and-segment-auth).
 - **No cleanup or deletion (SA-014, SA-015):** abandoned execution files, coordination documents, and dispatched outbox rows are kept.
 - **No authentication or authorization (SA-034).**

@@ -64,6 +64,11 @@ export function useUploadQueue() {
         signed = await createSignedUpload({ fileName: item.file.name, sha256Hex: digest })
       }
 
+      if (!signed.signedUrl) {
+        updateItem(id, { phase: 'complete', result: signed, uploadProgress: 100 })
+        return
+      }
+
       // Retain the server identity before PUT; a transfer failure must never register again.
       updateItem(id, { phase: 'uploading', uploadProgress: 0, result: signed })
       await putFileWithProgress(signed.signedUrl, item.file, (percent) => {

@@ -128,6 +128,41 @@ public class VideoRepository {
                 .fetchOptional(this::toVideoRecord);
     }
 
+    /** Locks the upload that reserves this hash, but only if its transfer expired. */
+    public Optional<UUID> findExpiredUploadForUpdate(byte[] sha256) {
+        return dsl.select(VIDEOS.UPLOAD_ID).from(VIDEOS)
+                .where(VIDEOS.SHA256_HASH.eq(sha256)).and(VIDEOS.STATUS.eq(VideoStatus.FAILED.name()))
+                .andExists(dsl.selectOne().from(PROCESSING_ATTEMPTS)
+                        .where(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(VIDEOS.ACTIVE_ATTEMPT_ID))
+                        .and(PROCESSING_ATTEMPTS.STAGE.eq("UPLOAD_EXPIRED")))
+                .forUpdate().of(VIDEOS)
+                .fetchOptional(VIDEOS.UPLOAD_ID);
+    }
+
+    /**
+     * Caller locks the video first. The initial attempt is reused because S3 events identify it by upload ID.
+     * @return {@code false} when the video failed for any reason other than an expired transfer
+     */
+    @Transactional
+    public boolean reopenExpiredUpload(UUID uploadId) {
+        var reopened = dsl.update(PROCESSING_ATTEMPTS)
+                .set(PROCESSING_ATTEMPTS.STAGE, "AWAITING_UPLOAD")
+                .setNull(PROCESSING_ATTEMPTS.COMPLETED_AT)
+                .setNull(PROCESSING_ATTEMPTS.FAILURE_CODE)
+                .setNull(PROCESSING_ATTEMPTS.FAILURE_DETAIL)
+                .where(PROCESSING_ATTEMPTS.UPLOAD_ID.eq(uploadId))
+                .and(PROCESSING_ATTEMPTS.STAGE.eq("UPLOAD_EXPIRED"))
+                .and(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(dsl.select(VIDEOS.ACTIVE_ATTEMPT_ID).from(VIDEOS)
+                        .where(VIDEOS.UPLOAD_ID.eq(uploadId)).and(VIDEOS.STATUS.eq(VideoStatus.FAILED.name()))))
+                .execute() == 1;
+        if (reopened) {
+            dsl.update(VIDEOS).set(VIDEOS.STATUS, VideoStatus.AWAITING_UPLOAD.name())
+                    .set(VIDEOS.UPDATED_AT, OffsetDateTime.now(ZoneId.systemDefault()))
+                    .where(VIDEOS.UPLOAD_ID.eq(uploadId)).execute();
+        }
+        return reopened;
+    }
+
     /** Refresh activity without changing the upload's identity, hash, or status. */
     public void refreshAwaitingUpload(UUID uploadId) {
         dsl.update(VIDEOS)
