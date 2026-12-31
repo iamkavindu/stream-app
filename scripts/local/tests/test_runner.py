@@ -91,6 +91,18 @@ class RunnerTest(unittest.TestCase):
             source.write_text('after')
             self.assertNotEqual(first, runner.native_digest())
 
+    def test_native_build_limits_threads_and_heap_inside_the_container(self):
+        app = runner.Runner()
+        self.addCleanup(app.close)
+        def build(args, **_):
+            (self.state / 'bootstrap').write_bytes(b'\x7fELFtest')
+        with patch.object(app, 'run', side_effect=build) as run:
+            app.build_worker(True)
+        args = run.call_args.args[0]
+        option = args.index('NATIVE_IMAGE_OPTIONS=--parallelism=6 -J-Xmx7g')
+        self.assertEqual('--env', args[option - 1])
+        self.assertLess(option, args.index(runner.NATIVE_IMAGE))
+
     def test_os_lock_excludes_second_runner_and_releases_after_failure(self):
         with runner.Lock():
             with self.assertRaisesRegex(RuntimeError, 'Another local runner'):

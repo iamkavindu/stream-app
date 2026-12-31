@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-31 — Limit native worker build threads and memory
+
+**Summary:** Stop the local runner's native Lambda build from running out of memory on a 16 GB machine with many CPU threads.
+
+**Changed**
+
+- `scripts/local/run.py` — build with `--parallelism=6 -J-Xmx7g` instead of GraalVM's defaults (one thread per CPU, about 75% of RAM)
+- `scripts/local/tests/test_runner.py`, `docs/local-run.md` — regression test and memory note
+
+**Validation:** all 17 runner tests pass. On a 16 GB, 20-thread Linux machine with the backend running, the defaults ran out of memory, a thread limit alone took 10:17 with heavy swapping, and both limits took 2:23. `./run-local.sh --rebuild-worker` then reached Ready. Windows was not tested locally.
+
+---
+
 ## 2026-12-31 — Recover videos stuck in processing
 
 **Summary:** Queue a job when upload reconciliation finds a received file, and make processing that never returns a result retryable.

@@ -209,6 +209,8 @@ class Runner:
                 '--mount', f'type=bind,source={inputs},target=/input,readonly',
                 '--mount', f'type=bind,source={STATE},target=/out',
                 '--mount', 'type=volume,source=streamapp-native-maven-cache,target=/root/.m2',
+                # GraalVM defaults (all CPUs, 75% of RAM) exhaust a 16 GB machine that also runs the backend.
+                '--env', 'NATIVE_IMAGE_OPTIONS=--parallelism=6 -J-Xmx7g',
                 '--entrypoint', '/bin/bash', NATIVE_IMAGE, '-c',
                 'set -eu\nmkdir /tmp/build\ncp -R /input/. /tmp/build/\ncd /tmp/build\n'
                 'sh mvnw --batch-mode --no-transfer-progress install -Dmaven.test.skip=true\n'
