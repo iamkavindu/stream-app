@@ -231,7 +231,7 @@ class VideoServiceUnitTest {
 
         assertThat(result.sourceReceived()).isTrue();
         assertThat(result.signedUrl()).isNull();
-        verify(videoRepository).updateStatus(uploadId, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS);
+        verify(videoRepository).startReceivedUpload(eq(uploadId), any());
         verify(s3Service, never()).createSignedPutUrl(any(), any());
     }
 

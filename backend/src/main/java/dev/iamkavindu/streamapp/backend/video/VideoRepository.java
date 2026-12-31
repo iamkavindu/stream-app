@@ -23,6 +23,8 @@ import static dev.iamkavindu.streamapp.backend.jooq.tables.ProcessingAttempts.PR
 @Repository
 public class VideoRepository {
 
+    private static final String PROCESSING_STALLED = "PROCESSING_STALLED";
+
     private final DSLContext dsl;
 
     public VideoRepository(DSLContext dsl) {
@@ -61,6 +63,22 @@ public class VideoRepository {
         dsl.insertInto(PROCESSING_ATTEMPTS).set(PROCESSING_ATTEMPTS.ATTEMPT_ID, attemptId)
                 .set(PROCESSING_ATTEMPTS.UPLOAD_ID, uploadId).set(PROCESSING_ATTEMPTS.STAGE, "QUEUED")
                 .set(PROCESSING_ATTEMPTS.CREATED_AT, now).set(PROCESSING_ATTEMPTS.QUEUED_AT, now).execute();
+        queueCommand(uploadId, attemptId, payload);
+    }
+
+    /**
+     * Caller locks the awaiting video first. Its S3 event may have been lost, so queue the initial attempt explicitly;
+     * if the event also arrives, the worker's lease and retained result absorb the duplicate.
+     */
+    @Transactional
+    public void startReceivedUpload(UUID uploadId, String payload) {
+        if (!updateStatus(uploadId, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS)) {
+            throw new IllegalStateException("Received upload requires an awaiting video");
+        }
+        queueCommand(uploadId, uploadId, payload);
+    }
+
+    private void queueCommand(UUID uploadId, UUID attemptId, String payload) {
         dsl.insertInto(PROCESSING_OUTBOX).set(PROCESSING_OUTBOX.ATTEMPT_ID, attemptId)
                 .set(PROCESSING_OUTBOX.UPLOAD_ID, uploadId).set(PROCESSING_OUTBOX.PAYLOAD, payload).execute();
     }
@@ -157,7 +175,10 @@ public class VideoRepository {
         return completeTranscode(uploadId, uploadId, terminalStatus);
     }
 
-    /** Settles only the matching active attempt; stale results cannot mutate status or activity. */
+    /**
+     * Settles only the matching active attempt; stale results cannot mutate status or activity.
+     * A stalled failure is only a missed deadline, so the attempt's real result may still replace it.
+     */
     @Transactional
     public boolean completeTranscode(UUID uploadId, UUID attemptId, VideoStatus terminalStatus) {
         return completeTranscode(uploadId, attemptId, terminalStatus, null, null);
@@ -185,7 +206,11 @@ public class VideoRepository {
                 .where(VIDEOS.UPLOAD_ID.eq(uploadId))
                 .and(VIDEOS.ACTIVE_ATTEMPT_ID.eq(attemptId))
                 .and(VIDEOS.STATUS.in(
-                        VideoStatus.AWAITING_UPLOAD.name(), VideoStatus.TRANSCODING_IN_PROGRESS.name()))
+                        VideoStatus.AWAITING_UPLOAD.name(), VideoStatus.TRANSCODING_IN_PROGRESS.name())
+                        .or(VIDEOS.STATUS.eq(VideoStatus.FAILED.name()).andExists(dsl.selectOne()
+                                .from(PROCESSING_ATTEMPTS)
+                                .where(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(attemptId))
+                                .and(PROCESSING_ATTEMPTS.FAILURE_CODE.eq(PROCESSING_STALLED)))))
                 .execute();
         if (updated == 0) {
             return false;
@@ -241,6 +266,31 @@ public class VideoRepository {
                     .and(PROCESSING_ATTEMPTS.UPLOAD_ID.eq(video.getUploadId())).execute());
         }
         return expired.size();
+    }
+
+    /**
+     * Fails processing that produced no result in time, which makes it eligible for processing retry.
+     * The deadline starts when the outbox command is sent, so a queue outage alone never fails a video.
+     * @return number of rows transitioned to {@code FAILED}
+     */
+    @Transactional
+    public int markStalledProcessingFailed(Duration timeout) {
+        var now = OffsetDateTime.now(ZoneId.systemDefault());
+        var cutoff = now.minus(timeout);
+        var stalled = dsl.update(VIDEOS)
+                .set(VIDEOS.STATUS, VideoStatus.FAILED.name())
+                .set(VIDEOS.UPDATED_AT, now)
+                .where(VIDEOS.STATUS.eq(VideoStatus.TRANSCODING_IN_PROGRESS.name()))
+                .and(VIDEOS.UPDATED_AT.lt(cutoff))
+                .andNotExists(dsl.selectOne().from(PROCESSING_OUTBOX)
+                        .where(PROCESSING_OUTBOX.ATTEMPT_ID.eq(VIDEOS.ACTIVE_ATTEMPT_ID))
+                        .and(PROCESSING_OUTBOX.DISPATCHED_AT.isNull().or(PROCESSING_OUTBOX.DISPATCHED_AT.ge(cutoff))))
+                .returning(VIDEOS.ACTIVE_ATTEMPT_ID, VIDEOS.UPLOAD_ID).fetch();
+        for (var video : stalled) {
+            settleAttempt(video.getUploadId(), video.getActiveAttemptId(), VideoStatus.FAILED, now,
+                    PROCESSING_STALLED, "No processing result arrived before the deadline.");
+        }
+        return stalled.size();
     }
 
     private VideoRecord toVideoRecord(VideosRecord record) {
