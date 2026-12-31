@@ -6,11 +6,6 @@ Thumbs.db
 .idea/
 *.iml
 
-# Cursor (keep project rules)
-.cursor/*
-!.cursor/rules/
-!.cursor/rules/**
-
 # Secrets
 .env
 
