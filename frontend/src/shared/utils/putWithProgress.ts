@@ -16,7 +16,8 @@ export function putFileWithProgress(
     })
 
     xhr.addEventListener('load', () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
+      // 412: If-None-Match found the file already stored, e.g. sent by another tab.
+      if ((xhr.status >= 200 && xhr.status < 300) || xhr.status === 412) {
         resolve()
         return
       }

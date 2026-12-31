@@ -1,11 +1,13 @@
 package dev.iamkavindu.streamapp.backend.video;
 
-import dev.iamkavindu.streamapp.backend.jooq.tables.records.VideosRecord;
 import dev.iamkavindu.streamapp.backend.video.model.VideoRecord;
 import dev.iamkavindu.streamapp.backend.video.model.VideoStatus;
 import dev.iamkavindu.streamapp.backend.video.model.ProcessingAttemptRecord;
 import dev.iamkavindu.streamapp.backend.video.model.PlaybackArtifactRecord;
+import org.jooq.Condition;
 import org.jooq.DSLContext;
+import org.jooq.Field;
+import org.jooq.Record;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -19,11 +21,19 @@ import java.time.Duration;
 import static dev.iamkavindu.streamapp.backend.jooq.tables.ProcessingOutbox.PROCESSING_OUTBOX;
 import static dev.iamkavindu.streamapp.backend.jooq.tables.Videos.VIDEOS;
 import static dev.iamkavindu.streamapp.backend.jooq.tables.ProcessingAttempts.PROCESSING_ATTEMPTS;
+import static org.jooq.impl.DSL.field;
+import static org.jooq.impl.DSL.selectOne;
 
 @Repository
 public class VideoRepository {
 
     private static final String PROCESSING_STALLED = "PROCESSING_STALLED";
+
+    private static final Condition IS_UPLOAD_EXPIRED = VIDEOS.STATUS.eq(VideoStatus.FAILED.name())
+            .andExists(selectOne().from(PROCESSING_ATTEMPTS)
+                    .where(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(VIDEOS.ACTIVE_ATTEMPT_ID))
+                    .and(PROCESSING_ATTEMPTS.STAGE.eq("UPLOAD_EXPIRED")));
+    private static final Field<Boolean> UPLOAD_EXPIRED = field(IS_UPLOAD_EXPIRED).as("upload_expired");
 
     private final DSLContext dsl;
 
@@ -110,31 +120,29 @@ public class VideoRepository {
     }
 
     public List<VideoRecord> findAll() {
-        return dsl.selectFrom(VIDEOS)
+        return dsl.select(VIDEOS.fields()).select(UPLOAD_EXPIRED).from(VIDEOS)
                 .orderBy(VIDEOS.CREATED_AT.desc())
                 .fetch(this::toVideoRecord);
     }
 
     public Optional<VideoRecord> findByUploadId(UUID uploadId) {
-        return dsl.selectFrom(VIDEOS)
+        return dsl.select(VIDEOS.fields()).select(UPLOAD_EXPIRED).from(VIDEOS)
                 .where(VIDEOS.UPLOAD_ID.eq(uploadId))
                 .fetchOptional(this::toVideoRecord);
     }
 
     public Optional<VideoRecord> findByUploadIdForUpdate(UUID uploadId) {
-        return dsl.selectFrom(VIDEOS)
+        return dsl.select(VIDEOS.fields()).select(UPLOAD_EXPIRED).from(VIDEOS)
                 .where(VIDEOS.UPLOAD_ID.eq(uploadId))
                 .forUpdate()
                 .fetchOptional(this::toVideoRecord);
     }
 
-    /** Locks the upload that reserves this hash, but only if its transfer expired. */
-    public Optional<UUID> findExpiredUploadForUpdate(byte[] sha256) {
+    /** Locks the upload that reserves this hash, but only if its file was never observed. */
+    public Optional<UUID> findUnfinishedUploadForUpdate(byte[] sha256) {
         return dsl.select(VIDEOS.UPLOAD_ID).from(VIDEOS)
-                .where(VIDEOS.SHA256_HASH.eq(sha256)).and(VIDEOS.STATUS.eq(VideoStatus.FAILED.name()))
-                .andExists(dsl.selectOne().from(PROCESSING_ATTEMPTS)
-                        .where(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(VIDEOS.ACTIVE_ATTEMPT_ID))
-                        .and(PROCESSING_ATTEMPTS.STAGE.eq("UPLOAD_EXPIRED")))
+                .where(VIDEOS.SHA256_HASH.eq(sha256))
+                .and(VIDEOS.STATUS.eq(VideoStatus.AWAITING_UPLOAD.name()).or(IS_UPLOAD_EXPIRED))
                 .forUpdate().of(VIDEOS)
                 .fetchOptional(VIDEOS.UPLOAD_ID);
     }
@@ -328,13 +336,15 @@ public class VideoRepository {
         return stalled.size();
     }
 
-    private VideoRecord toVideoRecord(VideosRecord record) {
+    private VideoRecord toVideoRecord(Record row) {
+        var record = row.into(VIDEOS);
         return new VideoRecord(
                 record.getUploadId(),
                 VideoStatus.valueOf(record.getStatus()),
                 record.getFileName(),
                 record.getCreatedAt(),
-                record.getUpdatedAt()
+                record.getUpdatedAt(),
+                row.get(UPLOAD_EXPIRED)
         );
     }
 }

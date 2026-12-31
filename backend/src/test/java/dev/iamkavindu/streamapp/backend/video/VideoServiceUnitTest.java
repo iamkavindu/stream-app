@@ -270,6 +270,6 @@ class VideoServiceUnitTest {
 
     private static VideoRecord videoRecord(UUID uploadId, VideoStatus status) {
         var now = OffsetDateTime.ofInstant(Instant.EPOCH, ZoneId.of("UTC"));
-        return new VideoRecord(uploadId, status, "demo.mp4", now, now);
+        return new VideoRecord(uploadId, status, "demo.mp4", now, now, false);
     }
 }

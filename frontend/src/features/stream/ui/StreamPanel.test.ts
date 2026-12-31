@@ -12,6 +12,7 @@ const baseVideo: VideoRecord = {
   fileName: 'demo.mp4',
   createdAt: '2026-06-27T12:00:00Z',
   updatedAt: '2026-06-27T12:00:00Z',
+  uploadExpired: false,
 }
 
 const videos = ref<VideoRecord[]>([])
@@ -134,6 +135,13 @@ describe('StreamPanel', () => {
     listError.value = null
     const wrapper = mount(StreamPanel, { global: { stubs: { VideoPlaylistItem: true, HlsPlayer: true } } })
     expect(wrapper.findAll('button').filter((b) => b.text() === 'Retry processing')).toHaveLength(1)
+    wrapper.unmount()
+  })
+  it('asks for the file again instead of offering processing retry on expired uploads', () => {
+    videos.value = [{ ...baseVideo, status: 'FAILED', uploadExpired: true }]
+    const wrapper = mount(StreamPanel, { global: { stubs: { HlsPlayer: true } } })
+    expect(wrapper.find(`[data-testid="retry-processing-${baseVideo.uploadId}"]`).exists()).toBe(false)
+    expect(wrapper.get('[data-testid="playlist-item-failed-hint"]').text()).toContain('Upload the same file again')
     wrapper.unmount()
   })
   it('disables retry while pending and reconciles accepted state', async () => {

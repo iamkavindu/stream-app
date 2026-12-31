@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Resume interrupted uploads and fix the expired-upload action
+
+**Summary:** Let a file be uploaded again right after a page refresh or lost response, and stop offering processing retry for expired uploads.
+
+**Changed**
+
+- `VideoService.createSignedUploadUrl`, `VideoRepository.findUnfinishedUploadForUpdate` — registering a file whose upload is unfinished resumes it instead of returning a duplicate error
+- `putWithProgress.ts` — treat `412` as uploaded, because the file is already stored
+- `VideoRecord.uploadExpired`, `StreamPanel.vue`, `types.ts` — expired uploads ask for the file again and hide **Retry processing**; the failed-processing hint now points to it
+- Backend and frontend tests; `docs/PROJECT.md`, `docs/BACKLOG.md`
+
+**Validation:** all 115 backend and 108 frontend tests and the frontend build pass. In the browser, a refresh during a PUT, a `412` from a file already stored, and re-uploading an expired file all worked; the refreshed and expired files were converted by the native Lambda.
+
+---
+
 ## 2026-12-31 — Recover expired uploads
 
 **Summary:** Let a file whose upload expired be uploaded again, instead of rejecting it as a duplicate forever.

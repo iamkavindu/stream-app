@@ -97,7 +97,7 @@ function onPlaybackError(message: string): void {
               :selected="selectedUploadId === video.uploadId"
               @select="onSelect"
             />
-            <div v-if="video.status === 'FAILED'" class="px-2">
+            <div v-if="video.status === 'FAILED' && !video.uploadExpired" class="px-2">
               <button type="button"
                 class="text-sm font-medium text-sky-700 disabled:text-slate-400"
                 :disabled="retryPending.has(video.uploadId)"

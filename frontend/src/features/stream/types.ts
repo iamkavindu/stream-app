@@ -13,6 +13,7 @@ export interface VideoRecord {
   fileName: string
   createdAt: string
   updatedAt: string
+  uploadExpired: boolean
 }
 
 export interface SignedGetUrlResponse {
@@ -37,14 +38,17 @@ export function isFailed(status: VideoStatus): boolean {
   return status === 'FAILED'
 }
 
-export function playerStatusMessage(status: VideoStatus): string {
+export function playerStatusMessage(status: VideoStatus, uploadExpired = false): string {
+  if (uploadExpired) {
+    return 'The upload expired before the file was received. Upload the same file again to continue.'
+  }
   switch (status) {
     case 'AWAITING_UPLOAD':
       return 'Upload has not finished yet. The library refreshes automatically while videos are processing.'
     case 'TRANSCODING_IN_PROGRESS':
       return 'This video is still transcoding. Wait for the status badge to show Ready, or select it again after the list updates.'
     case 'FAILED':
-      return 'Transcoding failed for this video and it cannot be played. Remove the source file and upload again, or click Refresh to confirm the status.'
+      return 'Transcoding failed for this video and it cannot be played. Use Retry processing in the library to try again.'
     default:
       return 'This video is not ready to stream yet.'
   }
