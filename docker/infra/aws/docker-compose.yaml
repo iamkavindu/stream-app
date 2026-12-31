@@ -2,7 +2,7 @@ services:
   floci:
     image: floci/floci:2.1.0
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./data:/app/data
@@ -17,7 +17,7 @@ services:
   floci-ui:
     image: floci/floci-ui:latest
     ports:
-      - "4500:4500"
+      - "127.0.0.1:4500:4500"
     environment:
       FLOCI_ENDPOINT: http://floci:4566
       AWS_REGION: us-east-1

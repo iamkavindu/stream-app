@@ -22,6 +22,15 @@ function createQueueItem(file: File): UploadQueueItem {
 export function useUploadQueue() {
   const items = ref<UploadQueueItem[]>([])
 
+  // Hashing reads the whole file into memory, so take one file at a time.
+  let lastHash: Promise<unknown> = Promise.resolve()
+
+  function hashInTurn(file: File): Promise<string> {
+    const digest = lastHash.then(() => sha256Hex(file))
+    lastHash = digest.catch(() => undefined)
+    return digest
+  }
+
   function getItem(id: string): UploadQueueItem | undefined {
     return items.value.find((entry) => entry.id === id)
   }
@@ -59,7 +68,7 @@ export function useUploadQueue() {
         signed = { uploadId: decision.uploadId, fileName: decision.fileName, signedUrl: decision.signedUrl }
       } else {
         updateItem(id, { phase: 'hashing', error: null, failedAtPhase: null })
-        const digest = await sha256Hex(item.file)
+        const digest = await hashInTurn(item.file)
         updateItem(id, { sha256: digest, phase: 'creating' })
         signed = await createSignedUpload({ fileName: item.file.name, sha256Hex: digest })
       }

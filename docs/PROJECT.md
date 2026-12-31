@@ -8,7 +8,7 @@
 
 Its purpose is to demonstrate Floci's S3, SNS, SQS, and Lambda integration, including failures and recovery. That is why a small demo has leases, an outbox, dead-letter queues, and attempt history.
 
-**Scope:** one user on a trusted network. There is no authentication, and this is not a production deployment. The Compose files publish PostgreSQL (`5432`), Floci (`4566`), and Floci UI (`4500`) on all network interfaces, and Floci mounts the Docker socket. Do not run it on an untrusted network without a firewall (SA-031).
+**Scope:** one user on one machine. There is no authentication, and this is not a production deployment. The Compose files publish PostgreSQL (`5432`), Floci (`4566`), and Floci UI (`4500`) on `127.0.0.1` only. Keep it that way: Floci has no real login and mounts the Docker socket, so anyone who can reach it can run containers on the machine.
 
 Prioritized implementation work, acceptance criteria, and dependencies are tracked in [BACKLOG.md](./BACKLOG.md). That backlog describes proposals; this document describes implemented behavior. `SA-xxx` IDs refer to backlog items.
 
@@ -89,9 +89,9 @@ Feature-based layout under `frontend/src/`:
 | `shared/ui/` | App shell (`AppTabNav`) |
 | `router/` | Vue Router (`/upload`, `/stream`) |
 
-**Upload tab flow:** user adds one or more `.mp4` files via a persistent drop zone (left) → each file appears in a vertical queue (right) → per-file pipeline with step chips and a unified progress bar:
+**Upload tab flow:** user drops or browses for one or more `.mp4` files (left); other files are skipped and named → each file appears in a vertical queue (right) → per-file pipeline with step chips and a unified progress bar:
 
-1. **Hashing** — SHA-256 via Web Crypto (`shared/utils/sha256.ts`)
+1. **Hashing** — SHA-256 via Web Crypto (`shared/utils/sha256.ts`), one file at a time because each file is read fully into memory
 2. **Creating** — `POST /api/v1/videos` for presigned PUT URL
 3. **Uploading** — `PUT` to S3 with byte progress (`putFileWithProgress`)
 4. **Complete** or **Failed** — registration is retained before PUT. After a transfer failure, **Retry** checks the existing upload and obtains a fresh URL without another registration or hash. If the source already arrived, it skips PUT. Failure before a registration response, or a page refresh, restarts registration, which resumes the same upload.

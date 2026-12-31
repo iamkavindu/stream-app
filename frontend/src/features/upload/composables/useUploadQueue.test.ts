@@ -85,6 +85,24 @@ describe('useUploadQueue', () => {
     expect(queue.items.value[0]?.failedAtPhase).toBe('creating')
   })
 
+  it('hashes one file at a time and continues after a failure', async () => {
+    let failFirst!: (error: Error) => void
+    vi.mocked(sha256Hex)
+      .mockReturnValueOnce(new Promise((_, reject) => { failFirst = reject }))
+      .mockResolvedValueOnce('digest')
+    vi.mocked(createSignedUpload).mockResolvedValue({ uploadId: 'b', signedUrl: 'url', fileName: 'b.mp4' })
+    const queue = useUploadQueue()
+    queue.addFile(new File(['a'], 'a.mp4'))
+    queue.addFile(new File(['b'], 'b.mp4'))
+    await vi.waitFor(() => expect(sha256Hex).toHaveBeenCalled())
+    await new Promise((resolve) => setTimeout(resolve))
+    expect(sha256Hex).toHaveBeenCalledTimes(1)
+
+    failFirst(new Error('unreadable'))
+    await vi.waitFor(() => expect(queue.items.value[1]?.phase).toBe('complete'))
+    expect(queue.items.value[0]?.phase).toBe('failed')
+  })
+
   it('retries a failed upload from hashing', async () => {
     const file = new File(['video'], 'demo.mp4', { type: 'video/mp4' })
 

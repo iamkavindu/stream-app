@@ -7,8 +7,16 @@ import UploadQueueItemCard from '@/features/upload/ui/UploadQueueItemCard.vue'
 const { items, addFile, removeItem, retryItem } = useUploadQueue()
 const selectionError = ref<string | null>(null)
 
-function onFileSelected(file: File): void {
-  selectionError.value = addFile(file)
+function onFilesSelected(files: File[]): void {
+  selectionError.value = null
+  const skipped: string[] = []
+  for (const file of files) {
+    const error = addFile(file)
+    if (error) {
+      skipped.push(file.name)
+      selectionError.value = `${error} Skipped: ${skipped.join(', ')}`
+    }
+  }
 }
 </script>
 
@@ -24,7 +32,7 @@ function onFileSelected(file: File): void {
 
     <div class="grid gap-6 lg:grid-cols-2 lg:items-start">
       <div class="space-y-3">
-        <FileDropZone @select="onFileSelected" />
+        <FileDropZone @select="onFilesSelected" />
 
         <p v-if="selectionError" data-testid="selection-error" class="text-sm text-red-600">
           {{ selectionError }}

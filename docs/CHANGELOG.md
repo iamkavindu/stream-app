@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Close local ports and accept multi-file drops
+
+**Summary:** Make the local services reachable from this machine only, and upload every dropped file instead of the first.
+
+**Changed**
+
+- `docker/infra/aws/docker-compose.yaml`, `docker/infra/db/docker-compose.yaml` — publish PostgreSQL, Floci and Floci UI on `127.0.0.1` instead of all interfaces
+- `FileDropZone.vue`, `UploadPanel.vue` — accept several files from a drop or the file picker, and name the files that were skipped
+- `useUploadQueue.ts` — hash one file at a time, because each file is read fully into memory
+- Frontend tests; `docs/PROJECT.md`, `docs/BACKLOG.md`
+
+**Validation:** all 111 frontend tests and the build pass. In the running app, all five local ports refused connections on the LAN address, existing data was kept, and three videos dropped together with a text file were converted by the native Lambda. Windows was not tested.
+
+---
+
 ## 2026-12-31 — Fix slow uploads and 10-bit videos
 
 **Summary:** Accept a file that finishes uploading after its session expired, and always produce the most widely supported video format.

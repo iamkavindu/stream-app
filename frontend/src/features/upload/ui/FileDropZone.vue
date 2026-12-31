@@ -2,28 +2,28 @@
 import { ref } from 'vue'
 
 const emit = defineEmits<{
-  select: [file: File]
+  select: [files: File[]]
 }>()
 
 const isDragging = ref(false)
 const inputRef = ref<HTMLInputElement | null>(null)
 
-function emitFile(file: File | undefined): void {
-  if (file) {
-    emit('select', file)
+function emitFiles(files: FileList | null | undefined): void {
+  if (files?.length) {
+    emit('select', Array.from(files))
   }
 }
 
 function onInputChange(event: Event): void {
   const input = event.target as HTMLInputElement
-  emitFile(input.files?.[0])
+  emitFiles(input.files)
   input.value = ''
 }
 
 function onDrop(event: DragEvent): void {
   isDragging.value = false
   event.preventDefault()
-  emitFile(event.dataTransfer?.files[0])
+  emitFiles(event.dataTransfer?.files)
 }
 
 function onDragOver(event: DragEvent): void {
@@ -57,13 +57,14 @@ function openPicker(): void {
       ref="inputRef"
       data-testid="file-input"
       type="file"
+      multiple
       accept=".mp4,video/mp4"
       class="hidden"
       @change="onInputChange"
     />
 
-    <p class="text-lg font-medium text-slate-800">Drop an MP4 here</p>
-    <p class="mt-1 text-sm text-slate-500">or browse to add another file</p>
+    <p class="text-lg font-medium text-slate-800">Drop MP4 files here</p>
+    <p class="mt-1 text-sm text-slate-500">or browse to add more files</p>
 
     <button
       type="button"
