@@ -55,6 +55,7 @@ export function useUploadQueue() {
 
     try {
       let signed: SignedUrlCreatedResponse
+      let digest = item.sha256
       if (item.result) {
         updateItem(id, { phase: 'creating', error: null, failedAtPhase: null })
         const decision = await retryUpload(item.result.uploadId)
@@ -68,7 +69,7 @@ export function useUploadQueue() {
         signed = { uploadId: decision.uploadId, fileName: decision.fileName, signedUrl: decision.signedUrl }
       } else {
         updateItem(id, { phase: 'hashing', error: null, failedAtPhase: null })
-        const digest = await hashInTurn(item.file)
+        digest = await hashInTurn(item.file)
         updateItem(id, { sha256: digest, phase: 'creating' })
         signed = await createSignedUpload({ fileName: item.file.name, sha256Hex: digest })
       }
@@ -80,7 +81,7 @@ export function useUploadQueue() {
 
       // Retain the server identity before PUT; a transfer failure must never register again.
       updateItem(id, { phase: 'uploading', uploadProgress: 0, result: signed })
-      await putFileWithProgress(signed.signedUrl, item.file, (percent) => {
+      await putFileWithProgress(signed.signedUrl, item.file, digest!, (percent) => {
         updateItem(id, { uploadProgress: percent })
       })
 

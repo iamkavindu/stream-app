@@ -10,6 +10,7 @@ class MockXMLHttpRequest {
   setRequestHeader = vi.fn()
   send = vi.fn()
   status = 200
+  responseText = ''
   upload = {
     addEventListener: vi.fn(),
   }
@@ -44,7 +45,7 @@ describe('putFileWithProgress', () => {
     const file = new File(['video'], 'demo.mp4', { type: 'video/mp4' })
     const progress: number[] = []
 
-    const promise = putFileWithProgress('https://s3.example/upload', file, (percent) => {
+    const promise = putFileWithProgress('https://s3.example/upload', file, 'deadbeef', (percent) => {
       progress.push(percent)
     })
 
@@ -53,6 +54,8 @@ describe('putFileWithProgress', () => {
     expect(xhr?.open).toHaveBeenCalledWith('PUT', 'https://s3.example/upload')
     expect(xhr?.setRequestHeader).toHaveBeenCalledWith('Content-Type', 'video/mp4')
     expect(xhr?.setRequestHeader).toHaveBeenCalledWith('If-None-Match', '*')
+    // Storage expects the hash as base64 of the raw bytes, not hex.
+    expect(xhr?.setRequestHeader).toHaveBeenCalledWith('x-amz-checksum-sha256', '3q2+7w==')
 
     const progressHandler = xhr?.upload.addEventListener.mock.calls.find(
       ([event]) => event === 'progress',
@@ -72,18 +75,28 @@ describe('putFileWithProgress', () => {
 
   it('treats an existing file as uploaded', async () => {
     vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
-    const promise = putFileWithProgress('https://s3.example/upload', new File(['video'], 'demo.mp4'), () => {})
+    const promise = putFileWithProgress('https://s3.example/upload', new File(['video'], 'demo.mp4'), 'deadbeef', () => {})
     const xhr = MockXMLHttpRequest.instances[0]
     xhr!.status = 412
     xhr?.emit('load')
     await expect(promise).resolves.toBeUndefined()
   })
 
+  it('explains when storage receives different bytes than were hashed', async () => {
+    vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
+    const promise = putFileWithProgress('https://s3.example/upload', new File(['video'], 'demo.mp4'), 'deadbeef', () => {})
+    const xhr = MockXMLHttpRequest.instances[0]
+    xhr!.status = 400
+    xhr!.responseText = '<Error><Code>BadDigest</Code></Error>'
+    xhr?.emit('load')
+    await expect(promise).rejects.toThrow('did not match')
+  })
+
   it('rejects when upload returns non-success status', async () => {
     vi.stubGlobal('XMLHttpRequest', MockXMLHttpRequest)
 
     const file = new File(['video'], 'demo.mp4', { type: 'video/mp4' })
-    const promise = putFileWithProgress('https://s3.example/upload', file, () => {})
+    const promise = putFileWithProgress('https://s3.example/upload', file, 'deadbeef', () => {})
 
     const xhr = MockXMLHttpRequest.instances[0]
     xhr!.status = 500

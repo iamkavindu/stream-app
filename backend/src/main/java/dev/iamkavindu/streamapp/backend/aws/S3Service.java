@@ -4,8 +4,10 @@ import io.awspring.cloud.s3.S3Template;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Exception;
+import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 import java.time.Duration;
+import java.util.Base64;
 import java.util.UUID;
 
 @Service
@@ -15,10 +17,12 @@ public class S3Service {
 
     private final S3Template s3Template;
     private final S3Client s3Client;
+    private final S3Presigner s3Presigner;
 
-    public S3Service(S3Template s3Template, S3Client s3Client) {
+    public S3Service(S3Template s3Template, S3Client s3Client, S3Presigner s3Presigner) {
         this.s3Template = s3Template;
         this.s3Client = s3Client;
+        this.s3Presigner = s3Presigner;
     }
 
     public boolean uploadSourceExists(UUID uploadId, String fileName) {
@@ -36,10 +40,17 @@ public class S3Service {
         }
     }
 
-    public String createSignedPutUrl(UUID uploadId, String fileName) {
-        var objectKey = S3ObjectKeys.uploadObjectKey(uploadId, fileName);
-        return s3Template.createSignedPutURL(UPLOAD_BUCKET, objectKey, Duration.ofMinutes(15))
-                .toString();
+    /**
+     * The client must send the signed {@code x-amz-checksum-sha256} header, so storage rejects other bytes.
+     * Floci checks the header when it is sent but, unlike S3, accepts a request without it.
+     */
+    public String createSignedPutUrl(UUID uploadId, String fileName, byte[] sha256) {
+        return s3Presigner.presignPutObject(presign -> presign
+                .signatureDuration(Duration.ofMinutes(15))
+                .putObjectRequest(put -> put.bucket(UPLOAD_BUCKET)
+                        .key(S3ObjectKeys.uploadObjectKey(uploadId, fileName))
+                        .checksumSHA256(Base64.getEncoder().encodeToString(sha256))))
+                .url().toString();
     }
 
     /**

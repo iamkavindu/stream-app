@@ -400,7 +400,7 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 }
 ```
 
-**Follow-up (client-side):** `PUT` with `If-None-Match: *` and the video bytes to `signedUrl` with appropriate `Content-Type` (e.g. `video/mp4`). See `stream_app-endpoints.http`.
+**Follow-up (client-side):** `PUT` the video bytes to `signedUrl` with `If-None-Match: *`, `Content-Type` (e.g. `video/mp4`), and `x-amz-checksum-sha256` set to the base64 of the raw SHA-256 bytes (not of the hex text). Storage answers `400 BadDigest` and stores nothing when the bytes do not match. The hash is signed into the URL, so real S3 requires the header; Floci 2.1.0 checks it only when it is sent. See `stream_app-endpoints.http`.
 
 **Registering an unfinished file again:** if the hash belongs to an upload that is still `AWAITING_UPLOAD` or has expired, the same upload is resumed instead of rejected, following the retry-transfer rules below. The response is still `201`, with the existing `uploadId` and original `fileName`, even if the new request used another name. `signedUrl` is `null` when the file had already arrived; the client then skips the `PUT`.
 
@@ -419,7 +419,7 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 - A missing source receives a new 15-minute URL for the original key; activity (`updated_at`) is refreshed so cleanup does not immediately expire a recently renewed transfer. Identity and unique hash remain unchanged.
 - An existing source returns `sourceReceived: true`, `signedUrl: null`, moves the video to processing, and queues a command for the initial attempt in the same transaction, in case the S3 event was lost. If the event also arrives, the worker's lease and retained result absorb the duplicate. Processing/ready rows also return received without signing. This indicates transfer completion, not playback readiness.
 - Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`, unless the upload expired. An expired upload goes back to `AWAITING_UPLOAD` on its initial attempt, clearing the recorded expiry, and then follows the rules above.
-- Browser conditional PUTs guard the HEAD-to-PUT race. A `412` means the source is already stored and counts as uploaded; other failures remain transfer errors, and pressing Retry reconciles the source again. Declared checksum and size are not verified (SA-011).
+- Browser conditional PUTs guard the HEAD-to-PUT race. A `412` means the source is already stored and counts as uploaded; other failures remain transfer errors, and pressing Retry reconciles the source again. Storage rejects bytes that do not match the declared hash, but Floci cannot enforce this for a direct client that omits the checksum header. Size and media type are not verified (SA-011).
 
 **Retry processing** `POST /api/v1/videos/{uploadId}/processing-retries` (no body) → `202 Accepted` (`ProcessingRetryRecord`):
 
@@ -631,8 +631,8 @@ JVM compile/tests (no native image): `./mvnw test` from `transcode-lambda/`.
 
 - `V1__create_videos.sql` does not create the `streamapp` schema; Flyway `default-schema=streamapp` and jOOQ codegen `createSchemas=true` handle schema creation — align these if startup fails.
 - jOOQ code generation spins up a temporary PostgreSQL container (Testcontainers). Docker must be running for `mvn compile` / `mvn package`. Skip with `-Djooq.codegen.skip=true` only if generated sources already exist.
-- **Backend tests** (`cd backend && ./mvnw test`): PostgreSQL 18 + Floci via Testcontainers. Default excludes `@Tag("slow")` and `@Tag("pipeline")`. Run all: `./mvnw test -DexcludedGroups=`. Slow only: `-Dgroups=slow`. Pipeline: `-Dgroups=pipeline`.
-- **transcode-lambda tests** (`cd transcode-lambda && ./mvnw test`): Floci Testcontainers; deterministic fault-injection tests run without FFmpeg; invalid-media integration requires configured FFmpeg and otherwise skips; the FFmpeg output format test runs when FFmpeg is installed; the S3 transcode test is tagged `slow` and excluded by default.
+- **Backend tests** (`cd backend && ./mvnw test`): PostgreSQL 18 + Floci via Testcontainers. Default excludes `@Tag("slow")` and `@Tag("pipeline")`. Run all: `./mvnw test -DexcludedGroups=`. Slow only: `-Dgroups=slow -DexcludedGroups=`. Pipeline: `-Dgroups=pipeline -DexcludedGroups=`. A filter that selects no tests fails the build. The backend `slow` and `pipeline` tests currently fail: the S3 upload event does not reach the backend queue in the test container, although it does in the running app (SA-023).
+- **transcode-lambda tests** (`cd transcode-lambda && ./mvnw test`): Floci Testcontainers; deterministic fault-injection tests run without FFmpeg; invalid-media integration requires configured FFmpeg and otherwise skips; the FFmpeg output format test runs when FFmpeg is installed; the S3 transcode test is tagged `slow` and excluded by default (`-Dgroups=slow -DexcludedGroups=`).
 - Recommended dev startup order: DB → Floci (`docker compose up`) → backend (creates S3 buckets) → re-run `aws-init` if the upload-bucket notification was skipped.
 
 ### jOOQ code generation

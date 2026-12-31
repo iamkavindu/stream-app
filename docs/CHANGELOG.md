@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Reject uploads that do not match their hash
+
+**Summary:** Storage now refuses a file whose bytes differ from the declared SHA-256, and the slow-test commands run tests again.
+
+**Changed**
+
+- `S3Service.createSignedPutUrl`, `VideoService`, `VideoRepository.findSha256` — sign the declared hash into the upload URL
+- `putWithProgress.ts`, `useUploadQueue.ts` — send the hash with the file and explain a mismatch
+- Both `pom.xml` files — `excludedGroups` is now a property, so the command line can override it, and selecting no tests fails the build
+- Tests; `docs/PROJECT.md`, `docs/BACKLOG.md`
+
+**Validation:** all 117 backend, 38 Lambda and 112 frontend tests and the frontend build pass. In the browser, a transfer with altered bytes got `400` and a clear message, Retry then uploaded the real file, and it played. The Lambda `slow` test passes. The backend `slow` and `pipeline` tests fail, also on unchanged `main`.
+
+---
+
 ## 2026-12-31 — Close local ports and accept multi-file drops
 
 **Summary:** Make the local services reachable from this machine only, and upload every dropped file instead of the first.

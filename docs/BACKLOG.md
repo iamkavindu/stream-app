@@ -126,6 +126,10 @@ SA-013 retry API/outbox slice: PR #21 ready for review; hosted CI passed 105 bac
 
 SA-015 slice 1, on `fix/stuck-processing-recovery`: stalled processing becomes `FAILED` and retryable after a deadline, a late result can still settle it, and upload reconciliation queues its own job. Source/artifact checks before failing work, missed-result repair and orphan cleanup remain.
 
-SA-031 bind addresses, on `fix/local-ports-multi-file-drop`: the Compose services listen on `127.0.0.1` only. The other release checks remain.
+SA-031 bind addresses, merged in PR #30: the Compose services listen on `127.0.0.1` only. The other release checks remain.
+
+SA-011 checksum slice, on `fix/upload-hash-check`: the declared SHA-256 is signed into the upload URL and storage rejects other bytes. Size, duration, type and ffprobe checks remain. Files already stored with the wrong bytes still block the real file until video deletion exists.
+
+SA-023 note: the backend `slow` and `pipeline` tests never ran because the documented command selected none. They run now and fail, because the S3 upload event does not reach the backend queue in the test container.
 
 SA-013 UI slice: PR #22 ready for review, stacked on PR #21. Hosted 105 frontend tests/build, 105 backend/37 Lambda tests without skips and Linux/Windows runner checks pass. Native/browser action acceptance remains local.

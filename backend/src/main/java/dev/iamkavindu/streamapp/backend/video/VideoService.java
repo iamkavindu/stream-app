@@ -138,7 +138,7 @@ public class VideoService {
 
 
 
-        var signedUrl = s3Service.createSignedPutUrl(uploadId, fileName);
+        var signedUrl = s3Service.createSignedPutUrl(uploadId, fileName, shaHex);
 
         return new SignedUrlCreatedRecord(uploadId, signedUrl, fileName);
 
@@ -163,7 +163,8 @@ public class VideoService {
             return new UploadRetryRecord(uploadId, video.fileName(), true, null);
         }
         videoRepository.refreshAwaitingUpload(uploadId);
-        var signedUrl = s3Service.createSignedPutUrl(uploadId, video.fileName());
+        var signedUrl = s3Service.createSignedPutUrl(uploadId, video.fileName(),
+                videoRepository.findSha256(uploadId));
         return new UploadRetryRecord(uploadId, video.fileName(), false, signedUrl);
     }
 

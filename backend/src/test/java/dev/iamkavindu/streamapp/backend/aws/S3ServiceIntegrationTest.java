@@ -14,7 +14,10 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.Base64;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -35,11 +38,11 @@ class S3ServiceIntegrationTest {
     FlociContainer floci;
 
     @Test
-    void createSignedPutUrl_targetsUploadBucketObjectKey() {
+    void createSignedPutUrl_targetsUploadBucketObjectKey() throws Exception {
         var uploadId = UUID.randomUUID();
         var objectKey = S3ObjectKeys.uploadObjectKey(uploadId, "demo.mp4");
 
-        var signedUrl = s3Service.createSignedPutUrl(uploadId, "demo.mp4");
+        var signedUrl = s3Service.createSignedPutUrl(uploadId, "demo.mp4", sha256("original"));
 
         assertThat(signedUrl).contains(UPLOAD_BUCKET).contains(objectKey);
     }
@@ -70,7 +73,7 @@ class S3ServiceIntegrationTest {
     void conditionalPresignedPut_preventsOverwriteOnFloci() throws Exception {
         var uploadId = UUID.randomUUID();
         var url = PresignedUrlTestSupport.toPathStyleHttpUrl(
-                s3Service.createSignedPutUrl(uploadId, "demo.mp4"), floci);
+                s3Service.createSignedPutUrl(uploadId, "demo.mp4", sha256("original")), floci);
         try (var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()) {
             var first = HttpRequest.newBuilder(URI.create(url)).timeout(Duration.ofSeconds(10))
                     .header("If-None-Match", "*")
@@ -83,6 +86,33 @@ class S3ServiceIntegrationTest {
         }
         assertThat(s3Client.getObjectAsBytes(b -> b.bucket(UPLOAD_BUCKET)
                 .key(S3ObjectKeys.uploadObjectKey(uploadId, "demo.mp4"))).asUtf8String()).isEqualTo("original");
+    }
+
+    @Test
+    void presignedPut_signsTheHashAndRejectsOtherBytes() throws Exception {
+        var uploadId = UUID.randomUUID();
+        var hash = sha256("original");
+        var signedUrl = s3Service.createSignedPutUrl(uploadId, "demo.mp4", hash);
+        assertThat(signedUrl).contains("x-amz-checksum-sha256");
+
+        try (var http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build()) {
+            var request = HttpRequest.newBuilder(URI.create(PresignedUrlTestSupport.toPathStyleHttpUrl(signedUrl, floci)))
+                    .timeout(Duration.ofSeconds(10))
+                    .header("x-amz-checksum-sha256", Base64.getEncoder().encodeToString(hash));
+            var wrong = http.send(request.PUT(HttpRequest.BodyPublishers.ofString("junk")).build(),
+                    HttpResponse.BodyHandlers.ofString());
+            assertThat(wrong.statusCode()).isEqualTo(400);
+            assertThat(wrong.body()).contains("BadDigest");
+            assertThat(s3Service.uploadSourceExists(uploadId, "demo.mp4")).isFalse();
+
+            var right = http.send(request.PUT(HttpRequest.BodyPublishers.ofString("original")).build(),
+                    HttpResponse.BodyHandlers.discarding());
+            assertThat(right.statusCode()).isEqualTo(200);
+        }
+    }
+
+    private static byte[] sha256(String content) throws NoSuchAlgorithmException {
+        return MessageDigest.getInstance("SHA-256").digest(content.getBytes());
     }
 
     @Test

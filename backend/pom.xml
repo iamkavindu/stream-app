@@ -28,6 +28,10 @@
     </scm>
     <properties>
         <java.version>25</java.version>
+        <!-- A property, so -DexcludedGroups= can override it; a value in the plugin configuration cannot be. -->
+        <excludedGroups>slow,pipeline</excludedGroups>
+        <!-- Fail instead of reporting success when the tag filters select no tests. -->
+        <failIfNoTests>true</failIfNoTests>
         <testcontainers-jooq-codegen-maven-plugin.version>1.0.0</testcontainers-jooq-codegen-maven-plugin.version>
         <testcontainers-floci.version>2.0.0</testcontainers-floci.version>
     </properties>
@@ -151,9 +155,6 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
-                <configuration>
-                    <excludedGroups>slow,pipeline</excludedGroups>
-                </configuration>
             </plugin>
             <plugin>
                 <groupId>org.graalvm.buildtools</groupId>
