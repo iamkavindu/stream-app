@@ -11,7 +11,7 @@ describe('FileDropZone', () => {
     Object.defineProperty(input, 'files', { value: [file] })
     await wrapper.get('[data-testid="file-input"]').trigger('change')
 
-    expect(wrapper.emitted('select')).toEqual([[file]])
+    expect(wrapper.emitted('select')).toEqual([[[file]]])
   })
 
   it('emits select when a file is dropped', async () => {
@@ -26,8 +26,18 @@ describe('FileDropZone', () => {
       dataTransfer: { files: [file] },
     })
 
-    expect(wrapper.emitted('select')).toEqual([[file]])
+    expect(wrapper.emitted('select')).toEqual([[[file]]])
     expect(dropZone.classes()).not.toContain('border-sky-500')
+  })
+
+  it('emits every dropped file together', async () => {
+    const wrapper = mount(FileDropZone)
+    const files = ['a.mp4', 'b.mp4', 'c.mp4'].map((name) => new File(['video'], name))
+
+    await wrapper.get('[data-testid="file-drop-zone"]').trigger('drop', { dataTransfer: { files } })
+
+    expect(wrapper.emitted('select')).toEqual([[files]])
+    expect(wrapper.get('[data-testid="file-input"]').attributes('multiple')).toBeDefined()
   })
 
   it('clears drag styling on dragleave', async () => {
