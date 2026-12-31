@@ -20,6 +20,7 @@ import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.SqsAsyncClient;
 import software.amazon.awssdk.services.sqs.model.*;
 import tools.jackson.databind.ObjectMapper;
+import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
@@ -86,6 +87,81 @@ class ProcessingRetryIntegrationTest {
         assertThat(job.sourceKey()).isEqualTo(id + "/demo.mp4");
         assertThat(videos.completeTranscode(id, attempt, VideoStatus.FAILED)).isTrue();
         assertThat(videos.findAttempts(id).getLast().queuedAt()).isEqualTo(queued.queuedAt());
+    }
+
+    @Test
+    void reconcilingReceivedUploadQueuesTheInitialAttemptOnce() throws Exception {
+        var id = UUID.randomUUID();
+        videos.createPendingUploadEntry(id, "my demo.mp4", TestData.uniqueShaBytes());
+        s3.putObject(r -> r.bucket("streamapp-uploads").key(id + "/my_demo.mp4"), RequestBody.fromString("source"));
+        for (int i = 0; i < 2; i++) {
+            mvc.perform(post("/api/v1/videos/{id}/upload-url", id))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.sourceReceived").value(true));
+        }
+        assertThat(videos.findAttempts(id)).singleElement()
+                .satisfies(attempt -> assertThat(attempt.stage()).isEqualTo("UPLOAD_OBSERVED"));
+        var job = mapper.readValue(dsl.selectFrom(PROCESSING_OUTBOX).fetchSingle().getPayload(), ProcessingJobRecord.class);
+        assertThat(job).isEqualTo(new ProcessingJobRecord(1, "TRANSCODE", id, id, id + "/my_demo.mp4"));
+    }
+
+    UUID processingSince(OffsetDateTime since) {
+        var id = UUID.randomUUID();
+        videos.createPendingUploadEntry(id, "demo.mp4", TestData.uniqueShaBytes());
+        videos.updateStatus(id, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS);
+        s3.putObject(r -> r.bucket("streamapp-uploads").key(id + "/demo.mp4"), RequestBody.fromString("source"));
+        startedAt(id, since);
+        return id;
+    }
+
+    void startedAt(UUID id, OffsetDateTime since) {
+        dsl.update(VIDEOS).set(VIDEOS.UPDATED_AT, since).where(VIDEOS.UPLOAD_ID.eq(id)).execute();
+    }
+
+    VideoStatus statusOf(UUID id) { return videos.findByUploadId(id).orElseThrow().status(); }
+
+    @Test
+    void stalledProcessingFailsAndCanBeRetried() {
+        var stalled = processingSince(OffsetDateTime.now().minusHours(4));
+        var recent = processingSince(OffsetDateTime.now().minusHours(2));
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(statusOf(recent)).isEqualTo(VideoStatus.TRANSCODING_IN_PROGRESS);
+        assertThat(statusOf(stalled)).isEqualTo(VideoStatus.FAILED);
+        var attempt = videos.findAttempts(stalled).getFirst();
+        assertThat(attempt.stage()).isEqualTo("FAILED");
+        assertThat(attempt.failureCode()).isEqualTo("PROCESSING_STALLED");
+        var retry = retries.retry(stalled);
+        assertThat(videos.completeTranscode(stalled, stalled, VideoStatus.PLAY_READY)).isFalse();
+        assertThat(videos.completeTranscode(stalled, retry.attemptId(), VideoStatus.FAILED)).isTrue();
+    }
+
+    @Test
+    void lateResultReplacesStalledFailureButNotARealOne() {
+        var id = processingSince(OffsetDateTime.now().minusHours(4));
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(videos.completeTranscode(id, id, VideoStatus.PLAY_READY)).isTrue();
+        assertThat(statusOf(id)).isEqualTo(VideoStatus.PLAY_READY);
+        var attempt = videos.findAttempts(id).getFirst();
+        assertThat(attempt.stage()).isEqualTo("SUCCEEDED");
+        assertThat(attempt.failureCode()).isNull();
+
+        var failed = processingSince(OffsetDateTime.now().minusHours(4));
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(videos.completeTranscode(failed, failed, VideoStatus.FAILED, "FFMPEG_EXIT", null)).isTrue();
+        assertThat(videos.completeTranscode(failed, failed, VideoStatus.PLAY_READY)).isFalse();
+    }
+
+    @Test
+    void stallDeadlineStartsWhenTheQueuedCommandIsSent() {
+        var id = retries.retry(failed(true)).uploadId();
+        startedAt(id, OffsetDateTime.now().minusHours(4));
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(statusOf(id)).isEqualTo(VideoStatus.TRANSCODING_IN_PROGRESS); // never sent
+        dsl.update(PROCESSING_OUTBOX).set(PROCESSING_OUTBOX.DISPATCHED_AT, OffsetDateTime.now().minusHours(1)).execute();
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(statusOf(id)).isEqualTo(VideoStatus.TRANSCODING_IN_PROGRESS); // sent recently
+        dsl.update(PROCESSING_OUTBOX).set(PROCESSING_OUTBOX.DISPATCHED_AT, OffsetDateTime.now().minusHours(4)).execute();
+        listeners.markStalledProcessingFailed(Duration.ofHours(3));
+        assertThat(statusOf(id)).isEqualTo(VideoStatus.FAILED);
     }
 
     @Test

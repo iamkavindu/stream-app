@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-31 — Recover videos stuck in processing
+
+**Summary:** Queue a job when upload reconciliation finds a received file, and make processing that never returns a result retryable.
+
+**Changed**
+
+- `VideoService.retryUpload`, `VideoRepository.startReceivedUpload` — write an outbox command for the initial attempt in the same transaction as the move to processing; previously a lost S3 event left the video stuck with no job
+- `StalledProcessingJob`, `VideoRepository.markStalledProcessingFailed` — mark processing `FAILED` with `PROCESSING_STALLED` after 3 hours without a result; commands not yet sent never stall
+- `VideoRepository.completeTranscode` — a late result for the same active attempt may replace a stalled failure, but no other terminal state
+- `application-dev.properties` — `streamapp.processing.stall.*` settings
+- Integration and unit tests; `docs/PROJECT.md`, `docs/BACKLOG.md`
+
+**Validation:** all 109 backend tests pass locally with PostgreSQL and Floci, including a test that failed before the upload fix. The deployed native Lambda and the browser were not exercised.
+
+---
+
 ## 2026-12-31 — Documentation reconciliation and Cursor removal
 
 **Summary:** Make `PROJECT.md` describe current behavior only, and replace the unused Cursor rule with `CLAUDE.md`.

@@ -32,6 +32,7 @@ import dev.iamkavindu.streamapp.backend.video.model.VideoStatusUpdateRecord;
 
 import dev.iamkavindu.streamapp.backend.video.model.UploadRetryRecord;
 import dev.iamkavindu.streamapp.backend.video.model.ProcessingAttemptRecord;
+import dev.iamkavindu.streamapp.backend.video.model.ProcessingJobRecord;
 
 import io.awspring.cloud.sqs.annotation.SqsListener;
 
@@ -150,7 +151,9 @@ public class VideoService {
             return new UploadRetryRecord(uploadId, video.fileName(), true, null);
         }
         if (s3Service.uploadSourceExists(uploadId, video.fileName())) {
-            videoRepository.updateStatus(uploadId, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS);
+            var job = new ProcessingJobRecord(1, "TRANSCODE", uploadId, uploadId,
+                    S3ObjectKeys.uploadObjectKey(uploadId, video.fileName()));
+            videoRepository.startReceivedUpload(uploadId, objectMapper.writeValueAsString(job));
             return new UploadRetryRecord(uploadId, video.fileName(), true, null);
         }
         videoRepository.refreshAwaitingUpload(uploadId);
@@ -176,6 +179,11 @@ public class VideoService {
 
         return videoRepository.markStaleAwaitingUploadsFailed(ttl);
 
+    }
+
+    @Transactional
+    public int markStalledProcessingFailed(Duration timeout) {
+        return videoRepository.markStalledProcessingFailed(timeout);
     }
 
 

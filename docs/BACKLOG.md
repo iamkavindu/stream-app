@@ -124,4 +124,6 @@ SA-006 is partial until PowerShell parity and deployed native retry exhaustion a
 
 SA-013 retry API/outbox slice: PR #21 ready for review; hosted CI passed 105 backend/37 Lambda tests without skips, frontend and runner checks. End-to-end retry acceptance remains local. Native explicit command identity/replay confirmed by user with unchanged result/artifacts/history; original-notification replay remains unreported.
 
+SA-015 slice 1, on `fix/stuck-processing-recovery`: stalled processing becomes `FAILED` and retryable after a deadline, a late result can still settle it, and upload reconciliation queues its own job. Source/artifact checks before failing work, missed-result repair and orphan cleanup remain.
+
 SA-013 UI slice: PR #22 ready for review, stacked on PR #21. Hosted 105 frontend tests/build, 105 backend/37 Lambda tests without skips and Linux/Windows runner checks pass. Native/browser action acceptance remains local.

@@ -155,7 +155,7 @@ sequenceDiagram
     FE->>Str: HLS.js loads manifest + segment files
 ```
 
-The execution prefix is `{uploadId}/attempts/{attemptId}/executions/{executionId}/`. A processing retry skips the upload and SNS steps: the backend sends a command to `video-processing-lambda` through its outbox (see [Durable processing retry](#durable-processing-retry)).
+The execution prefix is `{uploadId}/attempts/{attemptId}/executions/{executionId}/`. A processing retry or a reconciled upload skips the SNS step: the backend sends a command to `video-processing-lambda` through its outbox (see [Durable processing retry](#durable-processing-retry)).
 
 ### S3 object layout (`S3ObjectKeys`)
 
@@ -267,6 +267,19 @@ The command's explicit attempt controls the coordination key, output prefix, and
 
 **Retry in the UI:** failed library items offer **Retry processing**, separate from upload transfer retry. A per-video pending state blocks repeated clicks, and server conflict details are shown. An accepted retry enters processing immediately, and the list is refreshed after success or an ambiguous failure. Guards ignore stale list responses and callbacks after unmount. No file is reselected or uploaded. Acceptance steps are in [processing-retries.md](./processing-retries.md).
 
+### Stalled processing
+
+`StalledProcessingJob` marks a `TRANSCODING_IN_PROGRESS` video `FAILED` when no result arrives before a deadline, so processing retry becomes available. The attempt records `failureCode: PROCESSING_STALLED`.
+
+- The deadline starts when the video enters processing, or when its outbox command is sent, whichever is later. A command that has not been sent never stalls, so a queue outage alone does not fail a video.
+- A stall is a missed deadline, not proof of failure. If the attempt's real result arrives later and no retry has started, it replaces the stalled failure.
+
+| Property | Default | Purpose |
+|---|---|---|
+| `streamapp.processing.stall.timeout` | `3h` | Time allowed without a result; keep it above the 2.5-hour redelivery window (five receives at 1,800 seconds) |
+| `streamapp.processing.stall.interval` | `5m` | Delay between checks |
+| `streamapp.processing.stall.enabled` | `true` | Toggle the check |
+
 ### Frontend stream tab
 
 1. **Playlist panel** — `GET /api/v1/videos` → list `uploadId`, `fileName`, `status`.
@@ -301,7 +314,7 @@ Upload events arrive SNS-wrapped (S3 `ObjectCreated` fan-out from `video-upload-
 
 **Completion delivery semantics:** The repository uses one conditional update across both active states; a later upload event cannot regress a terminal row. Identical terminal results are acknowledged as duplicates; conflicting terminal results retain the first committed terminal state and are logged. Unknown upload IDs and invalid JSON, missing fields, or non-terminal statuses are logged and acknowledged without mutation. Database failures propagate so `ON_SUCCESS` does not acknowledge failed handling. Duplicate/conflicting results do not change `updated_at`.
 
-**Attempt matching:** `videos.active_attempt_id` identifies the attempt whose result counts; the initial attempt ID equals the upload ID. Settlement atomically requires the matching active attempt and an active status, so stale results cannot change status or activity, and no result revives a terminal row. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation. Do not roll back to a backend without version 2 support while version 2 messages are in flight.
+**Attempt matching:** `videos.active_attempt_id` identifies the attempt whose result counts; the initial attempt ID equals the upload ID. Settlement atomically requires the matching active attempt and an active status, so stale results cannot change status or activity. No result revives a terminal row, except a [stalled](#stalled-processing) one. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation. Do not roll back to a backend without version 2 support while version 2 messages are in flight.
 
 ### Processing attempt history
 
@@ -313,12 +326,12 @@ The `processing_attempts` table holds one row per attempt. Migration V3 imported
 | `UPLOAD_OBSERVED` | Backend processed upload notification or reconciled the stored source; worker start is unknown |
 | `QUEUED` | Retry and its outbox command committed; worker start is unknown |
 | `SUCCEEDED` | Matching success result committed |
-| `FAILED` | Matching failure result committed |
+| `FAILED` | Matching failure result committed, or processing stalled |
 | `UPLOAD_EXPIRED` | Backend inactivity cleanup committed |
 
 Video and history writes share a transaction and require the attempt to belong to the same video. Failed history writes roll back video transitions; duplicate, stale and conflicting results do not rewrite history. `uploadObservedAt` is the first accepted backend observation, and `completedAt` is backend settlement time, not the worker's finish time. Completion arriving before upload notification leaves upload observation unknown. V3 preserves imported state and registration creation time but does not invent historical observation/completion timestamps. Imported failures use `LEGACY_FAILURE_UNKNOWN`; new results without a reason use `TRANSCODE_FAILED`. `queuedAt` is null for attempts that were not created by a retry.
 
-New workers report `FFMPEG_EXIT` with the exit status. Upload expiry uses `UPLOAD_EXPIRED`. Success messages carry no failure reason. Version 2 messages without reason fields remain supported.
+New workers report `FFMPEG_EXIT` with the exit status. Upload expiry uses `UPLOAD_EXPIRED`, and a missed processing deadline uses `PROCESSING_STALLED`. Success messages carry no failure reason. Version 2 messages without reason fields remain supported.
 
 ## Domain model
 
@@ -338,7 +351,7 @@ Migrations are in `backend/src/main/resources/db/migration/` (V1 to V5).
 
 **Table `processing_attempts`** (V3 to V5): one row per attempt, referencing `videos`. Holds `stage`, observation times, `failure_code`, `failure_detail`, `imported`, `playlist_key` (V4), and `queued_at` (V5). See [Processing attempt history](#processing-attempt-history).
 
-**Table `processing_outbox`** (V5): one row per retry attempt. Holds the exact command `payload`, claim ownership, delivery count, next attempt time, `dispatched_at`, and `last_error`.
+**Table `processing_outbox`** (V5): one row per queued command (a retry, or a reconciled upload). Holds the exact command `payload`, claim ownership, delivery count, next attempt time, `dispatched_at`, and `last_error`.
 
 ### `VideoStatus` enum
 
@@ -347,7 +360,7 @@ Migrations are in `backend/src/main/resources/db/migration/` (V1 to V5).
 | `AWAITING_UPLOAD` | DB row created; client has not finished S3 PUT |
 | `TRANSCODING_IN_PROGRESS` | Source received or retry queued; no terminal result yet (worker start is unknown) |
 | `PLAY_READY` | HLS output in stream bucket; ready to play |
-| `FAILED` | Upload expired or transcoding failed |
+| `FAILED` | Upload expired, transcoding failed, or processing stalled |
 
 ## API (current)
 
@@ -401,7 +414,7 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 
 - The video row is locked during reconciliation and signing. For `AWAITING_UPLOAD`, HEAD checks the source key. A 404 is accepted as missing only after confirming the bucket is accessible; other storage errors propagate.
 - A missing source receives a new 15-minute URL for the original key; activity (`updated_at`) is refreshed so cleanup does not immediately expire a recently renewed transfer. Identity and unique hash remain unchanged.
-- An existing source returns `sourceReceived: true`, `signedUrl: null` and observes the upload via the existing conditional transition to processing. Processing/ready rows also return received without signing. This indicates transfer completion, not playback readiness.
+- An existing source returns `sourceReceived: true`, `signedUrl: null`, moves the video to processing, and queues a command for the initial attempt in the same transaction, in case the S3 event was lost. If the event also arrives, the worker's lease and retained result absorb the duplicate. Processing/ready rows also return received without signing. This indicates transfer completion, not playback readiness.
 - Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`. No terminal status is revived. An expired upload also counts as `FAILED` here (see [Known limits](#known-limits)).
 - Browser conditional PUTs guard the HEAD-to-PUT race. A rejected conditional write remains a transfer error; pressing Retry reconciles the source again. Declared checksum and size are not verified (SA-011).
 
@@ -466,8 +479,7 @@ Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Con
 
 ## Known limits
 
-- **Stuck processing (SA-015):** if a job uses up its queue deliveries, its video stays `TRANSCODING_IN_PROGRESS`. Processing retry rejects it, and there is no supported in-app recovery. Causes include repeated storage errors and conversions that always exceed the 300-second Lambda timeout. Replaying the dead-letter message helps only after the cause is fixed; read [queue-delivery.md](./queue-delivery.md) first.
-- **Upload reconciliation queues no job (no dedicated backlog item):** `POST .../upload-url` can move a received upload to processing, but it assumes the S3 event was delivered. If it was not, the video gets stuck as above. Confirm the S3 notification exists before uploading; the one-command runner checks this.
+- **Slow recovery from stalled processing (SA-015):** a video whose job is lost or keeps failing without a result stays `TRANSCODING_IN_PROGRESS` for up to about three hours, then becomes retryable (see [Stalled processing](#stalled-processing)). A conversion that always exceeds the 300-second Lambda timeout will stall again on every retry.
 - **Expired uploads reserve their hash (SA-005):** if the file never arrived, it cannot be registered again (duplicate), its transfer cannot be renewed (`FAILED`), and processing cannot be retried (no source).
 - **Public local streams:** generated HLS files are readable without signing in local development. See [HLS playback and segment auth](#hls-playback-and-segment-auth).
 - **No cleanup or deletion (SA-014, SA-015):** abandoned execution files, coordination documents, and dispatched outbox rows are kept.
@@ -551,7 +563,7 @@ $env:AWS_ENDPOINT_URL = "http://localhost:4566"
 | Topic / queue policies | — | S3 → SNS; SNS → SQS; Lambda → transcode-complete queue |
 | S3 notification | `streamapp-uploads` → SNS | Event `s3:ObjectCreated:*` |
 
-Each source queue has a matching `<source-name>-dlq`. Bootstrap reapplies delivery settings on existing queues: source retention 4 days, DLQ retention 14 days, maxReceiveCount 5, backend/completion visibility 30 seconds, and Lambda-source visibility 1,800 seconds. The deployment script retains a 300-second function timeout, enforces batch size one/window zero on new and existing mappings, and rejects a missing/wrong DLQ or insufficient visibility before deployment. See [delivery verification and replay](./queue-delivery.md). Queues are never purged/replaced during bootstrap; configured retention still expires old messages normally. DLQ arrival does not itself change the video's DB status.
+Each source queue has a matching `<source-name>-dlq`. Bootstrap reapplies delivery settings on existing queues: source retention 4 days, DLQ retention 14 days, maxReceiveCount 5, backend/completion visibility 30 seconds, and Lambda-source visibility 1,800 seconds. The deployment script retains a 300-second function timeout, enforces batch size one/window zero on new and existing mappings, and rejects a missing/wrong DLQ or insufficient visibility before deployment. See [delivery verification and replay](./queue-delivery.md). Queues are never purged/replaced during bootstrap; configured retention still expires old messages normally. DLQ arrival does not itself change the video's DB status; the [stall check](#stalled-processing) does so later.
 
 Buckets (`streamapp-uploads`, `streamapp-streams`), browser CORS, and local HLS read policy remain backend responsibilities (`ResourceInitialize`, `dev` profile).
 
