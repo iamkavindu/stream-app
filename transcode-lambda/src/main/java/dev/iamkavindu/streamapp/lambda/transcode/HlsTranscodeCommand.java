@@ -34,6 +34,9 @@ public final class HlsTranscodeCommand {
                 localInput.toString(),
                 "-vcodec",
                 "libx264",
+                // x264 otherwise keeps 10-bit or 4:4:4 sources, and decoding those depends on the browser and device.
+                "-pix_fmt",
+                "yuv420p",
                 "-preset",
                 "fast",
                 "-crf",

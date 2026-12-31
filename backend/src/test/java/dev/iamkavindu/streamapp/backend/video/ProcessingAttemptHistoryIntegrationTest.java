@@ -78,18 +78,32 @@ class ProcessingAttemptHistoryIntegrationTest {
     }
 
     @Test
-    void expiredUploadHasDistinctReasonAndCannotBeRevived() {
-        var uploadId = create();
-        dsl.update(VIDEOS).set(VIDEOS.UPDATED_AT, OffsetDateTime.now().minusHours(2))
-                .where(VIDEOS.UPLOAD_ID.eq(uploadId)).execute();
-        repository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
+    void expiredUploadHasDistinctReasonUntilItsResultArrives() {
+        var uploadId = createExpired();
         var expired = repository.findAttempts(uploadId).getFirst();
         assertThat(expired.stage()).isEqualTo("UPLOAD_EXPIRED");
         assertThat(expired.failureCode()).isEqualTo("UPLOAD_EXPIRED");
         assertThat(expired.completedAt()).isNotNull();
         repository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
-        service.onTranscodeComplete(MessagingFixtures.transcodeCompleteMessage(uploadId, "PLAY_READY"));
         assertThat(repository.findAttempts(uploadId).getFirst()).isEqualTo(expired);
+
+        service.onTranscodeComplete(MessagingFixtures.transcodeCompleteMessage(uploadId, "PLAY_READY"));
+        assertThat(repository.findByUploadId(uploadId).orElseThrow().status()).isEqualTo(VideoStatus.PLAY_READY);
+        assertThat(repository.findAttempts(uploadId).getFirst().failureCode()).isNull();
+    }
+
+    @Test
+    void slowUploadThatFinishesAfterExpiryStartsProcessing() {
+        var uploadId = createExpired();
+        service.onUploadComplete(MessagingFixtures.snsNotificationEnvelope(uploadId, "demo.mp4"));
+        assertThat(repository.findByUploadId(uploadId).orElseThrow().status())
+                .isEqualTo(VideoStatus.TRANSCODING_IN_PROGRESS);
+        assertThat(repository.findAttempts(uploadId)).singleElement().satisfies(attempt -> {
+            assertThat(attempt.stage()).isEqualTo("UPLOAD_OBSERVED");
+            assertThat(attempt.uploadObservedAt()).isNotNull();
+            assertThat(attempt.completedAt()).isNull();
+            assertThat(attempt.failureCode()).isNull();
+        });
     }
 
     @Test
@@ -130,6 +144,14 @@ class ProcessingAttemptHistoryIntegrationTest {
         }
         assertThat(repository.findAttempts(uploadId)).isEqualTo(before);
         assertThat(repository.findByUploadId(uploadId).orElseThrow().status()).isEqualTo(VideoStatus.AWAITING_UPLOAD);
+    }
+
+    private UUID createExpired() {
+        var uploadId = create();
+        dsl.update(VIDEOS).set(VIDEOS.UPDATED_AT, OffsetDateTime.now().minusHours(2))
+                .where(VIDEOS.UPLOAD_ID.eq(uploadId)).execute();
+        repository.markStaleAwaitingUploadsFailed(Duration.ofMinutes(30));
+        return uploadId;
     }
 
     private UUID create() {

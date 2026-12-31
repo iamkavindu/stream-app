@@ -189,6 +189,7 @@ FFmpeg flags (VOD fMP4 HLS, 4 s segments, single combined media file):
 | Flag | Value | Role |
 |------|-------|------|
 | `-vcodec` | `libx264` | H.264 video |
+| `-pix_fmt` | `yuv420p` | 8-bit 4:2:0, the most widely supported H.264 format. HDR is not tone-mapped, so its colors can look washed out |
 | `-preset` | `fast` | Encode speed |
 | `-crf` | `22` | Quality |
 | `-c:a` / `-b:a` | `aac` / `128k` | Audio |
@@ -314,7 +315,7 @@ Upload events arrive SNS-wrapped (S3 `ObjectCreated` fan-out from `video-upload-
 
 **Completion delivery semantics:** The repository uses one conditional update across both active states; a later upload event cannot regress a terminal row. Identical terminal results are acknowledged as duplicates; conflicting terminal results retain the first committed terminal state and are logged. Unknown upload IDs and invalid JSON, missing fields, or non-terminal statuses are logged and acknowledged without mutation. Database failures propagate so `ON_SUCCESS` does not acknowledge failed handling. Duplicate/conflicting results do not change `updated_at`.
 
-**Attempt matching:** `videos.active_attempt_id` identifies the attempt whose result counts; the initial attempt ID equals the upload ID. Settlement atomically requires the matching active attempt and an active status, so stale results cannot change status or activity. No result revives a terminal row, except a [stalled](#stalled-processing) one. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation. Do not roll back to a backend without version 2 support while version 2 messages are in flight.
+**Attempt matching:** `videos.active_attempt_id` identifies the attempt whose result counts; the initial attempt ID equals the upload ID. Settlement atomically requires the matching active attempt and an active status, so stale results cannot change status or activity. No result revives a terminal row, except a [stalled](#stalled-processing) or expired one. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation. Do not roll back to a backend without version 2 support while version 2 messages are in flight.
 
 ### Processing attempt history
 
@@ -463,7 +464,7 @@ Pass `signedUrl` to HLS.js as the manifest source. The manifest references `medi
 
 Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Conflict` (`video-not-ready`) when the video exists but is not `PLAY_READY`.
 
-**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when no upload has been observed within a configurable activity TTL (default 30 minutes). It does not check storage, so an upload whose event was lost is also marked `FAILED`; registering the file again, retrying the transfer, or retrying processing recovers it. Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
+**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when no upload has been observed within a configurable activity TTL (default 30 minutes). It does not check storage, so an upload whose event was lost is also marked `FAILED`; registering the file again, retrying the transfer, or retrying processing recovers it. A slow transfer can also outlast the TTL: when its upload event or worker result arrives, the expired upload continues normally. Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
 
 | Property | Default | Purpose |
 |----------|---------|---------|
@@ -631,7 +632,7 @@ JVM compile/tests (no native image): `./mvnw test` from `transcode-lambda/`.
 - `V1__create_videos.sql` does not create the `streamapp` schema; Flyway `default-schema=streamapp` and jOOQ codegen `createSchemas=true` handle schema creation — align these if startup fails.
 - jOOQ code generation spins up a temporary PostgreSQL container (Testcontainers). Docker must be running for `mvn compile` / `mvn package`. Skip with `-Djooq.codegen.skip=true` only if generated sources already exist.
 - **Backend tests** (`cd backend && ./mvnw test`): PostgreSQL 18 + Floci via Testcontainers. Default excludes `@Tag("slow")` and `@Tag("pipeline")`. Run all: `./mvnw test -DexcludedGroups=`. Slow only: `-Dgroups=slow`. Pipeline: `-Dgroups=pipeline`.
-- **transcode-lambda tests** (`cd transcode-lambda && ./mvnw test`): Floci Testcontainers; deterministic fault-injection tests run without FFmpeg; invalid-media integration requires configured FFmpeg and otherwise skips; real valid-media transcode tests need FFmpeg on PATH (`@Tag("slow")`, excluded by default).
+- **transcode-lambda tests** (`cd transcode-lambda && ./mvnw test`): Floci Testcontainers; deterministic fault-injection tests run without FFmpeg; invalid-media integration requires configured FFmpeg and otherwise skips; the FFmpeg output format test runs when FFmpeg is installed; the S3 transcode test is tagged `slow` and excluded by default.
 - Recommended dev startup order: DB → Floci (`docker compose up`) → backend (creates S3 buckets) → re-run `aws-init` if the upload-bucket notification was skipped.
 
 ### jOOQ code generation

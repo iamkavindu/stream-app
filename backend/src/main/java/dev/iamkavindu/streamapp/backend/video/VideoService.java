@@ -251,6 +251,10 @@ public class VideoService {
 
         var uploadId = event.get().uploadId();
 
+        // A slow transfer can finish after its session expired; the stored file makes it valid again.
+        videoRepository.findByUploadIdForUpdate(uploadId);
+        videoRepository.reopenExpiredUpload(uploadId);
+
         var updated = videoRepository.updateStatus(
 
                 uploadId, VideoStatus.AWAITING_UPLOAD, VideoStatus.TRANSCODING_IN_PROGRESS);

@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-31 — Fix slow uploads and 10-bit videos
+
+**Summary:** Accept a file that finishes uploading after its session expired, and always produce the most widely supported video format.
+
+**Changed**
+
+- `VideoService.onUploadComplete`, `VideoRepository.completeTranscode` — a late upload event or worker result continues an expired upload; both were ignored before
+- `HlsTranscodeCommand` (both copies) — convert to `yuv420p`; 10-bit sources previously became 10-bit H.264, which not every browser and device can decode
+- Backend integration and FFmpeg tests; the FFmpeg output test is no longer tagged `slow`, so it now runs by default and in CI
+- `docs/PROJECT.md`
+
+**Validation:** all 116 backend and 38 Lambda tests pass; the new checks failed before the fixes. In the running app, a 10-bit video sent after its session expired was converted by the native Lambda to 8-bit and played in Chrome. Chrome 159 also plays the old 10-bit format; Firefox and Safari were not tested.
+
+---
+
 ## 2026-12-31 — Resume interrupted uploads and fix the expired-upload action
 
 **Summary:** Let a file be uploaded again right after a page refresh or lost response, and stop offering processing retry for expired uploads.

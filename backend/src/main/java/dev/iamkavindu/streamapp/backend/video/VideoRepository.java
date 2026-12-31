@@ -220,7 +220,7 @@ public class VideoRepository {
 
     /**
      * Settles only the matching active attempt; stale results cannot mutate status or activity.
-     * A stalled failure is only a missed deadline, so the attempt's real result may still replace it.
+     * Stalled and expired failures are only missed deadlines, so the attempt's real result may still replace them.
      */
     @Transactional
     public boolean completeTranscode(UUID uploadId, UUID attemptId, VideoStatus terminalStatus) {
@@ -253,7 +253,7 @@ public class VideoRepository {
                         .or(VIDEOS.STATUS.eq(VideoStatus.FAILED.name()).andExists(dsl.selectOne()
                                 .from(PROCESSING_ATTEMPTS)
                                 .where(PROCESSING_ATTEMPTS.ATTEMPT_ID.eq(attemptId))
-                                .and(PROCESSING_ATTEMPTS.FAILURE_CODE.eq(PROCESSING_STALLED)))))
+                                .and(PROCESSING_ATTEMPTS.FAILURE_CODE.in(PROCESSING_STALLED, "UPLOAD_EXPIRED")))))
                 .execute();
         if (updated == 0) {
             return false;
