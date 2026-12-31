@@ -7,7 +7,7 @@ Run from a checkout of this repository. The runner starts the actual application
 - Python 3.10+ (`python3` on Linux; Python launcher `py -3` or `python` on Windows).
 - JDK 25+ with `java` and `javac` on PATH and a matching `JAVA_HOME` if set. Your working Java 27 setup is supported. Activate SDKMAN's JDK first if you use SDKMAN.
 - Node 22.18+ in the 22.x line, or 24.12+; Node 24 is the tested baseline. `node` and `npm` must be on PATH.
-- Docker Engine + Compose v2 on Linux, or Docker Desktop using **Linux containers / WSL2 engine** on Windows. Start Docker before running. The initial release supports an x86_64/amd64 Docker engine, matching the existing Lambda/FFmpeg setup. Leave enough Docker memory for the GraalVM native build (the previously used 16 GB machine is the local baseline, not an asserted minimum).
+- Docker Engine + Compose v2 on Linux, or Docker Desktop using **Linux containers / WSL2 engine** on Windows. Start Docker before running. The initial release supports an x86_64/amd64 Docker engine, matching the existing Lambda/FFmpeg setup. Leave enough Docker memory for the GraalVM native build (the previously used 16 GB machine is the local baseline, not an asserted minimum). The build is limited to six threads and a 7 GB heap, and used about 7.4 GB at its peak there; if it runs out of memory, close other applications and rerun.
 - Internet for images, Maven/npm dependencies and the initial FFmpeg download. No host AWS CLI, host GraalVM or manual WSL build shell is required.
 - Stop manually started backend/frontend instances first; ports 8080 and 5173 must be available. Infrastructure continues using existing ports 5432, 4566 and 4500 and the existing Compose data locations. Run one checkout at a time.
 
