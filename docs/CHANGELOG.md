@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-31 — Documentation reconciliation and Cursor removal
+
+**Summary:** Make `PROJECT.md` describe current behavior only, and replace the unused Cursor rule with `CLAUDE.md`.
+
+**Changed**
+
+- `docs/PROJECT.md` — remove claims that processing retry, leases and stored playlist keys do not exist; add the retry endpoint, `processing_attempts`, `processing_outbox` and `QUEUED`; show the per-execution storage layout; correct the completion message contract; add purpose, scope, terms and known limits; put the one-command runner first; move worker and retry sections under Architecture; remove PR, CI and status history
+- `CLAUDE.md` — new agent instructions; asks for the relevant `PROJECT.md` sections instead of the whole file
+- `.cursor/rules/project-documentation.mdc`, `.gitignore` — remove the Cursor rule and its ignore entries
+
+**Recorded from `PROJECT.md`:** native serialization of the version 2 failure fields (SA-008 slice 2) was verified locally; the PR #14 entry below still lists it as pending.
+
+**Validation:** documentation only. Local links and anchors resolve, and the 16 local runner tests pass; Java and frontend tests were not run.
+
+---
+
 ## 2026-10-17 — SA-013: processing retry UI
 
 Add a separate Retry processing action on failed library items, per-video pending/error state, duplicate-click guard and refresh after accepted or ambiguous responses. Reuse the existing upload without registration/file transfer. Library revisions prevent pre-action list successes/errors from overwriting accepted processing state; disposed views cannot restart refresh. All 105 frontend tests and production/type-check build pass locally. Hosted stacked CI passed 105 frontend tests/build, 105 backend and 37 Lambda tests without failures/errors/skips, plus Linux/Windows runner checks. Real native/browser retry acceptance remains local; see processing-retries.md.

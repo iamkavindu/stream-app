@@ -1,18 +1,23 @@
 # stream-app — Project Context
 
-> **Living document.** Read this at the start of every session. Update it whenever architecture, APIs, setup, or project status changes. See [CHANGELOG.md](./CHANGELOG.md) for a chronological record of changes.
+> **Living document.** Read this at the start of every session. Edit the existing section whenever architecture, APIs, or setup change. See [CHANGELOG.md](./CHANGELOG.md) for a chronological record of changes.
 
 ## Overview
 
 **stream-app** is a locally hosted video upload and HLS streaming demo. Clients upload via presigned object-storage URLs; the backend tracks metadata and SHA-256 duplicates, and a separate Lambda transcodes media for playback through Floci-emulated AWS services.
 
-Prioritized implementation work, acceptance criteria, and dependencies are tracked in [BACKLOG.md](./BACKLOG.md). That backlog describes proposals; this document describes implemented behavior.
+Its purpose is to demonstrate Floci's S3, SNS, SQS, and Lambda integration, including failures and recovery. That is why a small demo has leases, an outbox, dead-letter queues, and attempt history.
+
+**Scope:** one user on a trusted network. There is no authentication, and this is not a production deployment. The Compose files publish PostgreSQL (`5432`), Floci (`4566`), and Floci UI (`4500`) on all network interfaces, and Floci mounts the Docker socket. Do not run it on an untrusted network without a firewall (SA-031).
+
+Prioritized implementation work, acceptance criteria, and dependencies are tracked in [BACKLOG.md](./BACKLOG.md). That backlog describes proposals; this document describes implemented behavior. `SA-xxx` IDs refer to backlog items.
+
+**Terms:** an *upload* is one registered video. Each try at processing it is an *attempt*; the first attempt reuses the upload ID. Each worker run of an attempt is an *execution* with its own output folder. A *lease* decides which execution may commit the attempt's result.
 
 | Item | Value |
 |------|-------|
 | Package | `dev.iamkavindu.streamapp` |
 | Version | `0.0.1-SNAPSHOT` |
-| Development baseline | `main` at `9db5dfc` for the 2026-10-05 review |
 | Frontend | Vue 3 + Vite + Tailwind CSS v4 (upload + stream tabs) |
 
 ## Repository layout
@@ -39,9 +44,11 @@ stream-app/
 ├── docker/infra/
 │   ├── db/                       # Local PostgreSQL 18 (Docker Compose)
 │   └── aws/                      # Local S3 via Floci + init-aws-resources.{sh,ps1}
+├── scripts/                      # Local runner (local/) and CI report checker (ci/)
+├── run-local.sh, run-local.ps1   # One-command local start
 ├── demo.mp4                      # Sample file for manual upload tests
 ├── stream_app-endpoints.http     # HTTP client requests (IntelliJ / VS Code)
-└── docs/                         # Project documentation (this file + changelog)
+└── docs/                         # Project documentation (this file, backlog, changelog, guides)
 ```
 
 ## Tech stack
@@ -87,13 +94,13 @@ Feature-based layout under `frontend/src/`:
 1. **Hashing** — SHA-256 via Web Crypto (`shared/utils/sha256.ts`)
 2. **Creating** — `POST /api/v1/videos` for presigned PUT URL
 3. **Uploading** — `PUT` to S3 with byte progress (`putFileWithProgress`)
-4. **Complete** or **Failed** — registration is retained before PUT. After a transfer failure, **Retry** checks the existing upload and obtains a fresh URL without another registration or hash. If the source already arrived, it skips PUT. Failure before a registration response still restarts registration; lost-response idempotency remains the next SA-005 slice.
+4. **Complete** or **Failed** — registration is retained before PUT. After a transfer failure, **Retry** checks the existing upload and obtains a fresh URL without another registration or hash. If the source already arrived, it skips PUT. Failure before a registration response restarts registration, which can then be rejected as a duplicate (SA-005).
 
-Uploads run independently so new files can be added while others are in progress. Completed or failed items can be removed from the queue. Queue identity survives retries while this composable remains mounted; navigation/refresh persistence remains SA-018. Browser PUT sends `If-None-Match: *` to reject writes to an existing source when the emulator supports the condition. Floci acceptance is covered by `conditionalPresignedPut_preventsOverwriteOnFloci` and requires local execution. Older Floci images had a [conditional-write gap](https://github.com/floci-io/floci/issues/565) fixed in [upstream PR #566](https://github.com/floci-io/floci/pull/566); keep this test as a merge gate against the actual image. Direct clients must send the same header; the signed URL alone does not enforce the condition.
+Uploads run independently so new files can be added while others are in progress. Completed or failed items can be removed from the queue. Queue identity survives retries while this composable remains mounted, but not navigation or refresh (SA-018). Browser PUT sends `If-None-Match: *` to reject writes to an existing source when the emulator supports the condition. `conditionalPresignedPut_preventsOverwriteOnFloci` verifies this and passes on `floci/floci:2.1.0`. Older Floci images had a [conditional-write gap](https://github.com/floci-io/floci/issues/565) fixed in [upstream PR #566](https://github.com/floci-io/floci/pull/566); keep this test as a merge gate against the actual image. Direct clients must send the same header; the signed URL alone does not enforce the condition.
 
 **Env:** `VITE_API_BASE_URL` (optional). Empty in local dev uses Vite proxy (`/api` → `http://localhost:8080`). See `frontend/.env.example`.
 
-**Stream tab flow:** on mount, `GET /api/v1/videos` populates the library panel → user selects a video → if `status === PLAY_READY`, `GET /api/v1/videos/{uploadId}/signed-url` returns a presigned `index.m3u8` URL → `HlsPlayer` loads it with hls.js (native HLS fallback on Safari). Non-ready videos show status-specific inline messages without calling the signed-url endpoint. While any video is `AWAITING_UPLOAD` or `TRANSCODING_IN_PROGRESS`, the library auto-refreshes every 4 seconds; polling stops when all videos are terminal (`PLAY_READY` or `FAILED`) or on tab unmount. SA-019 slice 1 shares one in-flight library request between polling and Refresh, schedules the next poll four seconds after completion, and backs off list errors to 8/16/32 seconds (resetting on success). Only the latest video selection may update URL/error/loading; late callbacks after unmount are ignored. A refreshed library clears removed selections and invalidates non-ready playback; a selected processing video starts playback when it becomes ready. Failed transcodes show a red badge and guidance in the playlist; API errors and HLS playback errors are shown separately in the player panel.
+**Stream tab flow:** on mount, `GET /api/v1/videos` populates the library panel → user selects a video → if `status === PLAY_READY`, `GET /api/v1/videos/{uploadId}/signed-url` returns a presigned `index.m3u8` URL → `HlsPlayer` loads it with hls.js (native HLS fallback on Safari). Non-ready videos show status-specific inline messages without calling the signed-url endpoint. While any video is `AWAITING_UPLOAD` or `TRANSCODING_IN_PROGRESS`, the library auto-refreshes every 4 seconds; polling stops when all videos are terminal (`PLAY_READY` or `FAILED`) or on tab unmount. Polling and Refresh share one in-flight library request; the next poll starts four seconds after completion, and list errors back off to 8/16/32 seconds (resetting on success). Only the latest video selection may update URL/error/loading; late callbacks after unmount are ignored. A refreshed library clears removed selections and invalidates non-ready playback; a selected processing video starts playback when it becomes ready. Failed transcodes show a red badge and guidance in the playlist; API errors and HLS playback errors are shown separately in the player panel.
 
 **Error responses:** Backend returns RFC 7807 `ProblemDetail` JSON (e.g. `409` duplicate upload, `409` video-not-ready). Frontend parses `detail` / `title` and surfaces per-file or player alerts.
 
@@ -134,18 +141,21 @@ sequenceDiagram
     Ql->>Lambda: upload-complete event
     Lambda->>Up: GET {uploadId}/{fileName}
     Lambda->>Lambda: FFmpeg → fMP4 HLS (single_file)
-    Lambda->>Str: PUT {uploadId}/index.m3u8, {uploadId}/media.mp4
+    Lambda->>Str: PUT media.mp4, then index.m3u8 under the execution prefix
+    Lambda->>Str: commit result to _processing/{uploadId}/{attemptId}.json
     Lambda->>Qc: VideoStatusUpdateRecord
     Qc->>Svc: transcode-complete message
-    Svc->>DB: PLAY_READY (or FAILED)
+    Svc->>DB: PLAY_READY + playlist_key (or FAILED)
 
     Note over FE,Str: 3. Playback (stream tab)
     FE->>API: GET /api/v1/videos (playlist metadata)
     FE->>API: GET /api/v1/videos/{uploadId}/signed-url
-    API->>Str: presigned GET for {uploadId}/index.m3u8
+    API->>Str: presigned GET for the stored playlist_key
     API-->>FE: signedUrl (HLS manifest)
     FE->>Str: HLS.js loads manifest + segment files
 ```
+
+The execution prefix is `{uploadId}/attempts/{attemptId}/executions/{executionId}/`. A processing retry skips the upload and SNS steps: the backend sends a command to `video-processing-lambda` through its outbox (see [Durable processing retry](#durable-processing-retry)).
 
 ### S3 object layout (`S3ObjectKeys`)
 
@@ -154,17 +164,18 @@ Bucket name is **not** part of the object key. Keys are shared conventions acros
 | Bucket | Object key pattern | Example | Purpose |
 |--------|-------------------|---------|---------|
 | `streamapp-uploads` | `{uploadId}/{fileName}` | `550e8400-…/demo.mp4` | Raw client upload (presigned PUT) |
-| `streamapp-streams` | `{uploadId}/index.m3u8` | `550e8400-…/index.m3u8` | HLS media playlist (presigned GET entry point) |
-| `streamapp-streams` | `{uploadId}/media.mp4` | `550e8400-…/media.mp4` | Single fMP4 media file (`-hls_flags single_file`) |
+| `streamapp-streams` | `{uploadId}/attempts/{attemptId}/executions/{executionId}/index.m3u8` | `550e8400-…/attempts/…/executions/…/index.m3u8` | HLS media playlist (presigned GET entry point) |
+| `streamapp-streams` | `{uploadId}/attempts/{attemptId}/executions/{executionId}/media.mp4` | `550e8400-…/attempts/…/executions/…/media.mp4` | Single fMP4 media file (`-hls_flags single_file`); the playlist references it relatively |
+| `streamapp-streams` | `_processing/{uploadId}/{attemptId}.json` | `_processing/550e8400-…/….json` | Lease and retained result; not publicly readable |
 
-`fileName` is sanitized (basename only; unsafe characters → `_`). Stream output names are fixed (`index.m3u8`, `media.mp4`) so backend, Lambda, and frontend agree without extra DB columns. Constants live in `S3ObjectKeys`; the FFmpeg argument list is in `HlsTranscodeCommand`.
+`fileName` is sanitized (basename only; unsafe characters → `_`). The backend stores the winning playlist key in `processing_attempts.playlist_key`. **Legacy videos** have no stored key and keep the fixed paths `{uploadId}/index.m3u8` and `{uploadId}/media.mp4`; no existing objects are moved. Constants live in `S3ObjectKeys`; the FFmpeg argument list is in `HlsTranscodeCommand`.
 
 ### Lambda transcode contract
 
 The Spring Cloud Function Lambda in `transcode-lambda/`:
 
-1. Consumes `video-processing-lambda` messages (SQS trigger; SNS-wrapped S3 `ObjectCreated` on `streamapp-uploads`).
-2. Parses `uploadId` via `S3UploadEventParser` (same logic as backend).
+1. Consumes `video-processing-lambda` messages (SQS trigger; SNS-wrapped S3 `ObjectCreated` on `streamapp-uploads`, or a direct [processing command](#processing-commands)).
+2. Parses `uploadId` via `S3UploadEventParser` (same logic as backend), or reads the upload and attempt IDs from the command.
 3. Downloads the raw MP4 from `streamapp-uploads`.
 4. Runs FFmpeg via `HlsTranscodeCommand.build(ffmpegPath, localInput, outputDir)`:
 
@@ -189,37 +200,78 @@ FFmpeg flags (VOD fMP4 HLS, 4 s segments, single combined media file):
 | `-hls_segment_filename` | `{outputDir}/media.mp4` | Combined fMP4 output |
 | *(final arg)* | `{outputDir}/index.m3u8` | Media playlist |
 
-5. Upload media first, then the playlist, under `streamapp-streams/{uploadId}/attempts/{attemptId}/executions/{executionId}/`. Commit the execution result conditionally before publishing readiness. Existing videos retain their legacy fixed paths.
-6. Publish a `VideoStatusUpdateRecord` JSON message to `video-transcode-complete-backend`:
+5. Uploads media first, then the playlist, under the execution prefix, and commits the result conditionally (see [Worker leases and publication](#worker-leases-and-publication)).
+6. Publishes a `VideoStatusUpdateRecord` JSON message to `video-transcode-complete-backend`:
 
 ```json
 {
   "uploadId": "550e8400-e29b-41d4-a716-446655440000",
   "status": "PLAY_READY",
   "attemptId": "550e8400-e29b-41d4-a716-446655440000",
-  "schemaVersion": 2
+  "schemaVersion": 2,
+  "playlistKey": "550e8400-e29b-41d4-a716-446655440000/attempts/550e8400-e29b-41d4-a716-446655440000/executions/{executionId}/index.m3u8"
 }
 ```
 
-Use `"status": "FAILED"` for a nonzero FFmpeg exit only after that result has been accepted by SQS. The backend atomically transitions either `AWAITING_UPLOAD` or `TRANSCODING_IN_PROGRESS` → `PLAY_READY` or `FAILED`, allowing completion to arrive before the separate upload notification.
+`playlistKey` is required for a successful retry attempt; without it the backend ignores the message, so a retry cannot fall back to legacy output. It is optional for the initial attempt. A `FAILED` message has no `playlistKey` and may carry `failureCode` (uppercase identifier, max 64 characters) and `failureDetail` (max 512 characters). Invalid failure metadata is rejected without mutation.
 
-**Result publication and redelivery (SA-004):** Queue lookup, serialization, and send failures propagate out of the function. A failed `PLAY_READY` send is never converted to `FAILED`. A nonzero FFmpeg exit publishes `FAILED`; failure to publish it also fails the invocation. Source download, output upload, temporary-file/output-artifact problems, and inability to start FFmpeg fail the invocation without publishing a terminal result. Interrupted workers restore the interrupt flag. The existing best-effort temporary-directory cleanup runs in `finally` on every path, including publication failure; stricter cleanup/process bounds remain SA-012.
+For a nonzero FFmpeg exit, the worker commits a `FAILED` result, then publishes it. A publish failure fails the invocation. The backend atomically transitions either `AWAITING_UPLOAD` or `TRANSCODING_IN_PROGRESS` → `PLAY_READY` or `FAILED`, allowing completion to arrive before the separate upload notification.
 
-The current nonzero FFmpeg exit policy is retained; exit code alone does not identify every failure cause. More detailed media validation/failure classification remains SA-011. SA-009 slice 2 adds execution leases, isolated outputs and retained results: redelivery republishes a committed result without retranscoding; unfinished work can recover under a new execution prefix. Processing retry dispatch remains future work. The consumer throws for the whole batch, so earlier successful records may also be redelivered. SA-006 slice 1 configures five receives before DLQ delivery, a 1,800-second Lambda source visibility window, and explicit retention; the user verified repeat provisioning, payload preservation, five-receive exhaustion, and DLQ replay on pinned Floci. Native delivery verification remains pending. Deployed/native Lambda redelivery still needs local acceptance verification.
+**Failure handling and redelivery:**
 
-Legacy stream-bucket layout (new executions use the isolated layout described under fenced worker publication):
+- Queue lookup, serialization, and send failures propagate out of the function. A failed `PLAY_READY` send is never converted to `FAILED`.
+- Source download, output upload, temporary-file/output-artifact problems, and inability to start FFmpeg fail the invocation without publishing a terminal result.
+- Interrupted workers restore the interrupt flag. Best-effort temporary-directory cleanup runs in `finally` on every path (stricter bounds: SA-012).
+- An FFmpeg exit code does not identify the cause, so `FFMPEG_EXIT` does not always mean invalid media (SA-011).
+- The consumer throws for the whole batch, so earlier successful records may be redelivered. Deployment enforces batch size one.
+- A message is received five times before it moves to the dead-letter queue. Queue settings are under [Local AWS services](#local-aws-services-floci).
 
-```
-streamapp-streams/{uploadId}/
-  index.m3u8    ← HLS manifest; references media.mp4 relatively
-  media.mp4     ← single fMP4 file (all fragments)
-```
+### Worker leases and publication
+
+`ProcessingLeaseStore` provides conditional-write coordination in the stream bucket at `_processing/{uploadId}/{attemptId}.json`. Initial creation uses `If-None-Match: *`; expired ownership replacement and durable result commit use `If-Match` against the observed ETag. Every claim gets a fresh execution ID. Busy/expired/lost ownership fails the invocation; it is never treated as completed work. A terminal result is retained for identical republication after restart, without redoing the work. Unknown/corrupt coordination or infrastructure errors fail closed.
+
+The lease lasts 10 minutes, above the deployed 300-second Lambda timeout. There is no heartbeat, so longer processing is not supported.
+
+Each execution writes `media.mp4`, then `index.m3u8`, under its own prefix, with conditional creation on both. Each recovered claim gets a new execution ID, so an expired worker cannot overwrite its successor's files. Only a current, unexpired ETag owner can durably commit the exact result. Transient failures conditionally expire unfinished ownership; release cannot erase an already committed or replaced result. Recovery after process death needs both lease expiry (10 minutes) and queue redelivery (1,800-second visibility).
+
+After commit, SQS failure fails the invocation. Redelivery reads/validates the retained result and republishes its identical body without downloading the source, rerunning FFmpeg, or rewriting output. Source/output/coordination errors do not become business failures. Nonzero FFmpeg exit retains a FAILED result before publication. Busy/lost ownership must not be acknowledged as success.
+
+Version 2 success results carry `playlistKey`; the backend validates the upload/attempt/canonical execution UUID layout and stores it atomically with settlement. Playback signs that active successful reference. Relative media and the local generated-object read policy work at either path depth.
+
+Coordination documents are not granted anonymous read by the local HLS policy. Do not delete them to trigger a retry: retained results are the delivery-deduplication boundary. Delivery is at least once. Behavior on real AWS (IAM, conditional writes, clock skew) is untested. Acceptance steps are in [worker-publication.md](./worker-publication.md).
+
+### Processing commands
+
+The Lambda queue accepts a direct JSON SQS body with `schemaVersion: 1`, `jobType: "TRANSCODE"`, `uploadId`, `attemptId`, and `sourceKey`. The source bucket remains configured by deployment. Source keys must match the video's existing flat sanitized upload prefix; there is no URL decoding of command keys. Unsupported or invalid direct commands fail the invocation and follow queue redrive, without acquiring a lease or reading source bytes. A malformed JSON message body also fails the invocation. Existing SNS-wrapped S3 notifications retain the initial `attemptId = uploadId`; they never infer a retry from current database state.
+
+The command's explicit attempt controls the coordination key, output prefix, and version 2 completion. Duplicate commands replay the retained outcome. Native probe commands are in [processing-command-acceptance.md](./processing-command-acceptance.md).
+
+### Durable processing retry
+
+`POST /api/v1/videos/{uploadId}/processing-retries` creates a new attempt for a `FAILED` video whose original source still exists. The response contract is under [API](#api-current).
+
+- Row locking serializes competing requests; only one can create the active attempt. Source, hash, public video ID, and previous attempt history stay unchanged.
+- If a 202 response is lost, a second request returns 409 while the attempt is active; the list and history show the actual state. A request after that attempt fails is a new retry.
+- The video update, `QUEUED` attempt, and outbox command commit in one transaction. `QUEUED` means the intent is saved, not that a worker started.
+- Network calls run outside database transactions. Rows are claimed with `SKIP LOCKED` on the database clock, and expired claims cannot acknowledge a send.
+- An outage delays dispatch; it does not mark the video `FAILED`. A crash after SQS accepts a send can resend the identical command, which the worker handles by replaying its retained result.
+
+| Dispatch setting | Value |
+|---|---|
+| Interval (`streamapp.processing.dispatch.interval`) | 5 seconds |
+| Claims per pass | At most 10, sequential |
+| Claim duration | 60 seconds |
+| Limit per network call | 10 seconds |
+| Retry backoff | 5 seconds to 5 minutes |
+| Pause switch | `streamapp.processing.dispatch.enabled=false`; pending commands are kept |
+
+**Retry in the UI:** failed library items offer **Retry processing**, separate from upload transfer retry. A per-video pending state blocks repeated clicks, and server conflict details are shown. An accepted retry enters processing immediately, and the list is refreshed after success or an ambiguous failure. Guards ignore stale list responses and callbacks after unmount. No file is reselected or uploaded. Acceptance steps are in [processing-retries.md](./processing-retries.md).
 
 ### Frontend stream tab
 
 1. **Playlist panel** — `GET /api/v1/videos` → list `uploadId`, `fileName`, `status`.
 2. **Player** — on user selection, if `status === PLAY_READY`, call `GET /api/v1/videos/{uploadId}/signed-url`.
-3. **HLS.js** — `hls.loadSource(signedUrl)` where `signedUrl` is the presigned `index.m3u8`; FFmpeg writes a relative reference to `media.mp4` in the same prefix.
+3. **HLS.js** — `hls.loadSource(signedUrl)` where `signedUrl` is the presigned `index.m3u8`; FFmpeg writes a relative reference to `media.mp4` under the same prefix.
 
 Only videos with status `PLAY_READY` receive a signed stream URL (`409 video-not-ready` otherwise).
 
@@ -234,7 +286,7 @@ A presigned URL covers **one** S3 object. HLS.js loads `index.m3u8` first, then 
 
 The backend returns a 15-minute presigned GET for the stored winning manifest, falling back to `{uploadId}/index.m3u8` for legacy videos. The local read policy also permits unsigned generated-object reads, so URL expiry is deliberately **not** an access boundary in this demo. It grants no list/write permissions or access to the upload bucket. `streamapp.local-hls.public-read-enabled` defaults to false and is explicitly enabled in `application-dev.properties`; disabling it stops policy updates but does not revoke an already installed policy. Remove that policy explicitly when switching an existing bucket to private delivery. Keep real AWS buckets private and use CloudFront signed cookies (or a proxy) for complete HLS access; do not deploy the local dev settings there.
 
-The worker writes `application/vnd.apple.mpegurl` for playlists and `video/mp4` for media. Redeploy the Lambda and transcode a new video to obtain the new metadata; existing objects are not rewritten. The default backend suite exercises the actual dev initializer and pinned Floci over HTTP: stored policy/CORS, relative unsigned media requests, exact `206` byte ranges, HEAD, preflight, and missing output. PR #12 hosted CI passed all 80 backend and 20 Lambda tests with zero skips, plus frontend tests/build. These synthetic bytes verify transport, not decoding or seeking. The user confirmed the application works after Linux native deployment and merged PR #12 on 2026-10-15. Specific Safari and expired-access scenarios were not separately reported. Browser/native acceptance steps are in [hls-delivery.md](./hls-delivery.md); policy enforcement outside the pinned emulator and private-access expiry remain unverified.
+The worker writes `application/vnd.apple.mpegurl` for playlists and `video/mp4` for media. Objects written by older workers are not rewritten. The default backend suite exercises the dev initializer and pinned Floci over HTTP: stored policy/CORS, relative unsigned media requests, exact `206` byte ranges, HEAD, preflight, and missing output. Those synthetic bytes verify transport, not decoding or seeking. Browser/native acceptance steps are in [hls-delivery.md](./hls-delivery.md).
 
 Buckets, CORS, and the opt-in local HLS read policy are applied by the backend on startup (`ResourceInitialize`, `dev` profile). SNS topic, SQS queues, and S3→SNS event notification are provisioned by `docker/infra/aws/init-aws-resources.sh` (Compose `aws-init`) or `init-aws-resources.ps1` (Windows host).
 
@@ -247,35 +299,32 @@ Buckets, CORS, and the opt-in local HLS read policy are applied by the backend o
 
 Upload events arrive SNS-wrapped (S3 `ObjectCreated` fan-out from `video-upload-events`). Transcode-complete messages are plain JSON (`VideoStatusUpdateRecord`).
 
-**Completion delivery semantics (SA-003):** The repository uses one conditional update across both active states; a later upload event cannot regress a terminal row. Identical terminal results are acknowledged as duplicates; conflicting terminal results retain the first committed terminal state and are logged. Unknown upload IDs and invalid JSON, missing fields, or non-terminal statuses are logged and acknowledged without mutation. Database failures propagate so `ON_SUCCESS` does not acknowledge failed handling. Duplicate/conflicting results do not change `updated_at`.
+**Completion delivery semantics:** The repository uses one conditional update across both active states; a later upload event cannot regress a terminal row. Identical terminal results are acknowledged as duplicates; conflicting terminal results retain the first committed terminal state and are logged. Unknown upload IDs and invalid JSON, missing fields, or non-terminal statuses are logged and acknowledged without mutation. Database failures propagate so `ON_SUCCESS` does not acknowledge failed handling. Duplicate/conflicting results do not change `updated_at`.
 
-SA-008 slice 1 adds `active_attempt_id` through forward migration V2, backfilled to `upload_id` for existing rows. New registrations use that same initial-attempt convention. The Lambda publishes `{uploadId, status, attemptId, schemaVersion: 2}` with `attemptId = uploadId` for S3 ObjectCreated jobs. Backend settlement atomically requires the matching active attempt and an active status; stale results cannot change status or activity. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation, following the current malformed-message policy.
+**Attempt matching:** `videos.active_attempt_id` identifies the attempt whose result counts; the initial attempt ID equals the upload ID. Settlement atomically requires the matching active attempt and an active status, so stale results cannot change status or activity, and no result revives a terminal row. Legacy messages (no attempt ID, absent version or version 1) can settle only the initial attempt. Version 2 without an attempt ID, an attempt ID without version 2, and unsupported versions are logged/acknowledged without mutation. Do not roll back to a backend without version 2 support while version 2 messages are in flight.
 
-PR #13 hosted CI passed 84 backend and 21 Lambda tests without failures/errors/skips, plus frontend tests/build, including V1-to-V2 existing-data migration and shared result-contract verification. The user confirmed local testing and merged PR #13 on 2026-10-15.
+### Processing attempt history
 
-Deploy the migrated backend **before** the new worker. Do not roll back the backend while version 2 messages are in flight. No processing retry endpoint or new-attempt dispatcher is introduced here: S3 notifications still represent only the initial attempt. SA-008 slice 2 persists attempt history and failure metadata. Durable retry dispatch, attempt-scoped artifacts and worker leases remain later SA-008/SA-009 slices. `FAILED` also covers stale-upload cleanup; results cannot revive terminal rows. SHA-256 uniqueness remains unchanged, including failed rows, until the recovery policy is implemented.
-
-### Processing attempt observations (SA-008 slice 2)
-
-Flyway V3 adds `processing_attempts`, with one imported initial attempt for each existing video. `GET /api/v1/videos/{uploadId}/attempts` returns chronological history (creation time, then attempt ID), active identity, stage, known observation times, failure reason and `imported`. Unknown IDs return the existing video-not-found ProblemDetail. The list API and frontend contract remain unchanged.
+The `processing_attempts` table holds one row per attempt. Migration V3 imported an initial attempt for each existing video. `GET /api/v1/videos/{uploadId}/attempts` returns chronological history (creation time, then attempt ID), active identity, stage, known observation times, failure reason and `imported`. Unknown IDs return the existing video-not-found ProblemDetail.
 
 | Stage | Evidence |
 |---|---|
 | `AWAITING_UPLOAD` | Registration committed |
 | `UPLOAD_OBSERVED` | Backend processed upload notification or reconciled the stored source; worker start is unknown |
+| `QUEUED` | Retry and its outbox command committed; worker start is unknown |
 | `SUCCEEDED` | Matching success result committed |
 | `FAILED` | Matching failure result committed |
 | `UPLOAD_EXPIRED` | Backend inactivity cleanup committed |
 
-Video and history writes share a transaction and require the attempt to belong to the same video. Failed history writes roll back video transitions; duplicate, stale and conflicting results do not rewrite history. `uploadObservedAt` is the first accepted backend observation, and `completedAt` is backend settlement time, not the worker's finish time. Completion arriving before upload notification leaves upload observation unknown. V3 preserves imported state and registration creation time but does not invent historical observation/completion timestamps. Imported failures use `LEGACY_FAILURE_UNKNOWN`; new results without a reason use `TRANSCODE_FAILED`.
+Video and history writes share a transaction and require the attempt to belong to the same video. Failed history writes roll back video transitions; duplicate, stale and conflicting results do not rewrite history. `uploadObservedAt` is the first accepted backend observation, and `completedAt` is backend settlement time, not the worker's finish time. Completion arriving before upload notification leaves upload observation unknown. V3 preserves imported state and registration creation time but does not invent historical observation/completion timestamps. Imported failures use `LEGACY_FAILURE_UNKNOWN`; new results without a reason use `TRANSCODE_FAILED`. `queuedAt` is null for attempts that were not created by a retry.
 
-Version 2 result messages gain optional `failureCode` (uppercase identifier, max 64 characters) and `failureDetail` (max 512 characters). New workers report `FFMPEG_EXIT` with the exit status; this does not claim every nonzero exit is invalid media. Upload expiry uses `UPLOAD_EXPIRED`. Success messages carry no failure reason. Invalid failure metadata is rejected without mutation. No worker-start percentage, queue dispatch time, artifact reference or lease is claimed yet.
-
-Rollout: restart/migrate the backend first, then rebuild/redeploy the native Lambda. Existing V2 workers with no reason fields remain supported. PR #14 hosted CI passed 90 backend and 21 Lambda tests with no failures/errors/skips, plus frontend tests/build. The user confirmed PR #14 works locally and merged it on 2026-10-15. Native serialization of those fields is locally verified; JVM CI covers the producer/consumer fixture and actual PostgreSQL persistence.
+New workers report `FFMPEG_EXIT` with the exit status. Upload expiry uses `UPLOAD_EXPIRED`. Success messages carry no failure reason. Version 2 messages without reason fields remain supported.
 
 ## Domain model
 
-Table: `videos` (Flyway V1 plus forward `V2__add_active_attempt_identity.sql`)
+Migrations are in `backend/src/main/resources/db/migration/` (V1 to V5).
+
+**Table `videos`** (V1, V2)
 
 | Column | Type | Notes |
 |--------|------|-------|
@@ -287,14 +336,18 @@ Table: `videos` (Flyway V1 plus forward `V2__add_active_attempt_identity.sql`)
 | `created_at` | TIMESTAMPTZ | |
 | `updated_at` | TIMESTAMPTZ | |
 
+**Table `processing_attempts`** (V3 to V5): one row per attempt, referencing `videos`. Holds `stage`, observation times, `failure_code`, `failure_detail`, `imported`, `playlist_key` (V4), and `queued_at` (V5). See [Processing attempt history](#processing-attempt-history).
+
+**Table `processing_outbox`** (V5): one row per retry attempt. Holds the exact command `payload`, claim ownership, delivery count, next attempt time, `dispatched_at`, and `last_error`.
+
 ### `VideoStatus` enum
 
 | Value | Meaning |
 |-------|---------|
 | `AWAITING_UPLOAD` | DB row created; client has not finished S3 PUT |
-| `TRANSCODING_IN_PROGRESS` | Upload landed in S3; transcode in progress |
+| `TRANSCODING_IN_PROGRESS` | Source received or retry queued; no terminal result yet (worker start is unknown) |
 | `PLAY_READY` | HLS output in stream bucket; ready to play |
-| `FAILED` | Upload or transcoding failed |
+| `FAILED` | Upload expired or transcoding failed |
 
 ## API (current)
 
@@ -305,6 +358,7 @@ Table: `videos` (Flyway V1 plus forward `V2__add_active_attempt_identity.sql`)
 | `GET` | `/api/v1/videos/{uploadId}/signed-url` | Implemented | Presigned S3 GET URL for the active winning HLS manifest, with legacy fixed-path fallback (`PLAY_READY` only) |
 | `POST` | `/api/v1/videos` | Implemented | Create pending upload row and return presigned S3 PUT URL |
 | `POST` | `/api/v1/videos/{uploadId}/upload-url` | Implemented | Reconcile/renew an existing pending transfer; never register another row |
+| `POST` | `/api/v1/videos/{uploadId}/processing-retries` | Implemented | Start a new processing attempt for a `FAILED` video whose source still exists |
 
 **Request body** (`SignedUrlCreateRequest` — validated with `@Valid`):
 
@@ -348,8 +402,20 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 - The video row is locked during reconciliation and signing. For `AWAITING_UPLOAD`, HEAD checks the source key. A 404 is accepted as missing only after confirming the bucket is accessible; other storage errors propagate.
 - A missing source receives a new 15-minute URL for the original key; activity (`updated_at`) is refreshed so cleanup does not immediately expire a recently renewed transfer. Identity and unique hash remain unchanged.
 - An existing source returns `sourceReceived: true`, `signedUrl: null` and observes the upload via the existing conditional transition to processing. Processing/ready rows also return received without signing. This indicates transfer completion, not playback readiness.
-- Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`. No terminal status is revived. Registration idempotency and distinguishing expired uploads from processing failures remain later SA-005 slices coordinated with SA-008.
-- Browser conditional PUTs guard the HEAD-to-PUT race. A rejected conditional write remains a transfer error; pressing Retry reconciles the source again. Verifying declared checksum/size remains SA-011.
+- Unknown IDs return `404 video-not-found`; `FAILED` returns `409 upload-not-retryable`. No terminal status is revived. An expired upload also counts as `FAILED` here (see [Known limits](#known-limits)).
+- Browser conditional PUTs guard the HEAD-to-PUT race. A rejected conditional write remains a transfer error; pressing Retry reconciles the source again. Declared checksum and size are not verified (SA-011).
+
+**Retry processing** `POST /api/v1/videos/{uploadId}/processing-retries` (no body) → `202 Accepted` (`ProcessingRetryRecord`):
+
+```json
+{
+  "uploadId": "550e8400-e29b-41d4-a716-446655440000",
+  "attemptId": "<new attempt UUID>",
+  "status": "TRANSCODING_IN_PROGRESS"
+}
+```
+
+Returns `404 video-not-found` for an unknown ID and `409 processing-not-retryable` when the video is not `FAILED` or its original source is missing.
 
 **List videos** `200 OK` (`VideoRecord[]`):
 
@@ -370,16 +436,16 @@ Invalid requests return `400 Bad Request` (`validation-failed` ProblemDetail).
 ```json
 {
   "uploadId": "550e8400-e29b-41d4-a716-446655440000",
-  "objectKey": "550e8400-e29b-41d4-a716-446655440000/index.m3u8",
+  "objectKey": "550e8400-e29b-41d4-a716-446655440000/attempts/550e8400-e29b-41d4-a716-446655440000/executions/{executionId}/index.m3u8",
   "signedUrl": "http://localhost:4566/streamapp-streams/.../index.m3u8?..."
 }
 ```
 
-Pass `signedUrl` to HLS.js as the manifest source. The manifest references `media.mp4` in the same `{uploadId}/` prefix (see **HLS playback and segment auth** above).
+Pass `signedUrl` to HLS.js as the manifest source. The manifest references `media.mp4` under the same prefix (see [HLS playback and segment auth](#hls-playback-and-segment-auth)). Legacy videos return `{uploadId}/index.m3u8`.
 
 Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Conflict` (`video-not-ready`) when the video exists but is not `PLAY_READY`.
 
-**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when the client never completes the S3 PUT within a configurable activity TTL (default 30 minutes). Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
+**Orphan upload cleanup:** a scheduled job marks `AWAITING_UPLOAD` rows as `FAILED` when no upload has been observed within a configurable activity TTL (default 30 minutes). It does not check storage, so an upload whose event was lost is also marked `FAILED`; processing retry can recover it if the source exists. Cleanup compares `updated_at`; URL renewal refreshes it, while terminal states remain untouched. Config in `application-dev.properties`:
 
 | Property | Default | Purpose |
 |----------|---------|---------|
@@ -398,58 +464,35 @@ Returns `404 Not Found` when `uploadId` is not in the database. Returns `409 Con
 }
 ```
 
-## Implementation status
+## Known limits
 
-### Done
-
-- Spring Boot project scaffold (`BackendApplication`)
-- Flyway migration for `videos` table
-- jOOQ codegen via Testcontainers (PostgreSQL 18) + Flyway migrations at build time
-- Docker Compose for local PostgreSQL and local S3 (Floci)
-- `VideoStatus` enum and jOOQ-backed `VideoRepository`
-- Signed upload flow: `VideoController` → `VideoService` → `S3Service`
-- SHA-256 duplicate rejection (`409` ProblemDetail via `BackendExceptionHandler`)
-- S3 presigned PUT URLs (15-minute expiry) via Spring Cloud AWS `S3Template`
-- Auto-create S3 buckets and upload-bucket CORS on backend startup (`ResourceInitialize`)
-- Spring Cloud AWS SQS (`spring-cloud-aws-starter-sqs`) for upload-complete and transcode-complete events
-- Floci dev bootstrap: SNS `video-upload-events`, SQS `video-processing-backend` / `video-processing-lambda` / `video-transcode-complete-backend`, S3→SNS notification (`init-aws-resources.sh`, Compose `aws-init`)
-- `@SqsListener` handlers: upload complete → `TRANSCODING_IN_PROGRESS`; transcode complete → `PLAY_READY` / `FAILED`
-- `S3UploadEventParser` — SNS-wrapped S3 `ObjectCreated` parsing
-- `AwsMessagingResources` — shared queue and topic names
-- `S3ObjectKeys` — shared upload/stream key layout (`{uploadId}/{fileName}`, `{uploadId}/index.m3u8`)
-- `S3Service.createSignedPlaylistGetUrl` — presigned GET for HLS manifest in stream bucket
-- RFC 7807 error handling (`BackendExceptionHandler`, `ProblemTypes`, `DuplicateVideoUploadException`)
-- Manual API test file (`stream_app-endpoints.http`) and sample `demo.mp4`
-- Backend tests: unit + integration via Testcontainers (PostgreSQL 18 + Floci): repository, S3 presign, REST API, direct and async SQS listeners (`@MessagingIntegrationTest`), upload flow, stale cleanup, RFC 7807 handler tests, shared contract fixtures (`test-fixtures/`); default `./mvnw test` excludes `@Tag("slow")` and `@Tag("pipeline")`
-- transcode-lambda tests: parser/command builder and deterministic `TranscoderUnitTest` fault injection; Floci invalid-media integration requires the configured FFmpeg executable; `@Tag("slow")` real valid-media transcode when FFmpeg is available
-- Vue 3 frontend with tabbed navigation (Upload | Stream)
-- Upload tab: persistent MP4 drop zone, multi-file queue, step chips, unified progress bar, per-file SHA-256 / signed-url / S3 PUT, RFC 7807 error alerts, and retry on failed uploads
-- Stream tab: video library from `GET /api/v1/videos`, auto-polling while videos transcode, signed manifest fetch, HLS.js player with distinct API vs playback error messages, failed-state playlist UX (`features/stream/`)
-- Vitest unit/component tests for upload and stream flows (95 tests across 18 files: composables, API clients, pure helpers, and UI components including `HlsPlayer`, `StreamPanel`, `FileDropZone`)
-- Transcode Lambda module (`transcode-lambda/`): SQS-triggered `Consumer<byte[]>` (raw SQS JSON parsed with Spring Jackson, not AWS `SQSEvent` serializers), SNS-wrapped S3 parsing, `HlsTranscodeCommand`, stream-bucket upload, `VideoStatusUpdateRecord` to `video-transcode-complete-backend`; WSL native build + Floci deploy scripts under `transcode-lambda/scripts/`
-- Root `README.md` with overview, diagrams, and local dev quick start
-- `POST /api/v1/videos` Bean Validation (`400 validation-failed` ProblemDetail)
-- Scheduled cleanup of stale `AWAITING_UPLOAD` rows (`StaleUploadCleanupJob`)
-- `LICENSE` — MIT (Copyright (c) 2026 Kavindu Perera)
-
-### Not done
-
-- Automated deployed-Lambda-to-browser acceptance verification (the user reports a working local demo; existing pipeline tests manually supply completion rather than executing the deployed native Lambda)
-- Authentication / authorization
-
-### Review baseline (2026-10-05)
-
-- PRs #1–#8 are merged. The user confirmed local Docker initialization for SA-001, frontend tests/build for SA-002, and the default backend Maven suite on Linux for SA-003 after correcting the Mockito import.
-- SA-004 is merged in PR #5; the user confirmed passing local Lambda-module tests. Native/deployed publication-outage recovery remains unverified.
-- SA-005 slice 1 retains known registration, renews pending transfers, and reconciles received sources. All 84 frontend tests and the production build pass; the initial user backend run passed 74 of 76 tests, exposing a Mockito re-stubbing error and ignored conditional writes on `hectorvent/floci:latest`. The user then confirmed all 76 backend and 19 Lambda JVM tests pass, with no skips, on Java 27/Linux using `floci/floci:2.1.0`; the conditional-overwrite test passes. Browser retry and Compose/native smoke checks remain pending. The remaining SA-005 acceptance criteria are still pending.
-- SA-002 fixes the `StreamPanel.test.ts` assertion typing using `find(...).exists()`: all 78 Vitest tests and `npm run build` (type checking plus bundling) pass. Vite still reports a non-blocking large stream-player chunk warning.
-- Review environment: Node 24, Java 17, no Docker. Java 25 integration tests, native Lambda execution, and browser playback have not been verified in that environment.
-
-- SA-006 slice 1 adds explicit queue visibility/retention, three DLQs, repeatable delivery-policy updates, and deployment guards. Shell CLI-double tests and the user-run isolated Floci redrive/replay probe pass. PowerShell and native worker delivery remain unverified. See [queue-delivery.md](./queue-delivery.md).
+- **Stuck processing (SA-015):** if a job uses up its queue deliveries, its video stays `TRANSCODING_IN_PROGRESS`. Processing retry rejects it, and there is no supported in-app recovery. Causes include repeated storage errors and conversions that always exceed the 300-second Lambda timeout. Replaying the dead-letter message helps only after the cause is fixed; read [queue-delivery.md](./queue-delivery.md) first.
+- **Upload reconciliation queues no job (no dedicated backlog item):** `POST .../upload-url` can move a received upload to processing, but it assumes the S3 event was delivered. If it was not, the video gets stuck as above. Confirm the S3 notification exists before uploading; the one-command runner checks this.
+- **Expired uploads reserve their hash (SA-005):** if the file never arrived, it cannot be registered again (duplicate), its transfer cannot be renewed (`FAILED`), and processing cannot be retried (no source).
+- **Public local streams:** generated HLS files are readable without signing in local development. See [HLS playback and segment auth](#hls-playback-and-segment-auth).
+- **No cleanup or deletion (SA-014, SA-015):** abandoned execution files, coordination documents, and dispatched outbox rows are kept.
+- **No authentication or authorization (SA-034).**
+- **Not yet verified:** a processing retry from the API through the native Lambda to playback; native replay of an original S3 notification; native recovery from a publication outage or an expired claim; the PowerShell queue bootstrap; Safari playback; expiry of private playback access.
 
 ## Local development
 
-Start infrastructure, then run the backend with the `dev` profile.
+Start everything with one command from the repository root:
+
+```bash
+./run-local.sh
+```
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\run-local.ps1
+```
+
+The runner needs Python 3.10+, JDK 25+, a supported Node version, and Docker (Linux/x86_64). It does not need the AWS CLI, GraalVM, or WSL on the host. See [local-run.md](./local-run.md) for prerequisites, logs, caches, stopping, and recovery.
+
+**To upgrade:** stop new uploads and rerun the runner. It starts and migrates the backend, drains and replaces the worker, then starts the frontend. Do not call the retry API until it prints **Ready**.
+
+### Manual alternative
+
+Use these steps to run or debug one part yourself. Start infrastructure, then run the backend with the `dev` profile. The worker steps are written for Windows with WSL. When upgrading manually, keep the same order: let running worker invocations finish, migrate the backend, replace the worker, then start the frontend.
 
 ### Database
 
@@ -463,7 +506,7 @@ docker compose -f docker/infra/db/docker-compose.yaml up -d
 | Database | `streamappdb` |
 | User / password | `streamapp` / `streamapp` |
 
-### Local S3 (Floci)
+### Local AWS services (Floci)
 
 ```bash
 docker compose -f docker/infra/aws/docker-compose.yaml up -d
@@ -475,7 +518,7 @@ docker compose -f docker/infra/aws/docker-compose.yaml up -d
 | Floci UI | `4500` | Web UI for browsing buckets/objects |
 | `aws-init` | — | One-shot init: SNS topic, SQS queues, S3→SNS notification |
 
-Compose, backend Testcontainers, and Lambda Testcontainers explicitly use `floci/floci:2.1.0`. The Java module remains at 2.0.0; its default is the legacy `hectorvent/floci:latest`, so both test configurations declare the replacement image as compatible. See the [release](https://github.com/floci-io/floci/releases/tag/2.1.0). This pin avoids silently testing a different/cached `latest` image; conditional-write acceptance passed in the user's backend suite; Compose/native behavior still requires local verification.
+Compose, backend Testcontainers, and Lambda Testcontainers explicitly use `floci/floci:2.1.0`. The Java module remains at 2.0.0; its default is the legacy `hectorvent/floci:latest`, so both test configurations declare the replacement image as compatible. See the [release](https://github.com/floci-io/floci/releases/tag/2.1.0). This pin avoids silently testing a different/cached `latest` image.
 
 Floci uses hybrid persistent storage under `docker/infra/aws/data/`.
 
@@ -586,13 +629,15 @@ Uses `testcontainers-jooq-codegen-maven-plugin` (not `DDLDatabase`). The old `DD
 
 ## Pull request validation
 
-`.github/workflows/frontend-ci.yml` runs on every pull request, pushes to `main`, and manual dispatch. The stable `Frontend tests and build` job uses Ubuntu 24.04 and Node 24.19.0, `npm ci` from the committed lockfile, all Vitest tests, and the production/type-checked build. Actions are pinned to verified commit revisions, token permissions are read-only, checkout credentials are not persisted, and superseded runs are cancelled. No path filtering skips the check on documentation-only PRs, so it can be made required in repository settings without leaving a pending check. Branch protection is not configured by this change.
+All three workflows run on every pull request, pushes to `main`, and manual dispatch:
 
-The frontend job summary states what its tier covers. The first GitHub-hosted frontend run passed locked installation, tests, build/type checking, and the manifest diff check. PR #10 is merged.
+| Workflow | Checks |
+|---|---|
+| `frontend-ci.yml` | `npm ci`, Vitest, type-checked production build |
+| `java-ci.yml` | `clean test` for `backend` and `transcode-lambda` on Java 25 with Docker and FFmpeg; rejects missing, failed, or unexpectedly skipped tests |
+| `local-runner-ci.yml` | Runner tests and both entry points on Linux and Windows |
 
-`.github/workflows/java-ci.yml` adds separate backend and Lambda JVM jobs on the same events using Java 25, Docker, and the committed Maven wrappers (`sh mvnw --batch-mode --no-transfer-progress clean test`). Backend jOOQ sources are freshly generated from Flyway/PostgreSQL; no generated-source bypass is used. The Lambda job installs and probes `/usr/bin/ffmpeg` so its default invalid-media integration test runs. The existing POM exclusion of `slow,pipeline` is retained. Matrix failures do not cancel the other module, reports are retained as artifacts for seven days, and Python report summaries reject missing/empty, malformed, failed, or unexpectedly skipped test runs. The report checker has four regression tests.
-
-PR #11 is merged. The first hosted Java CI run passed 76 backend and 19 Lambda tests with no failures/errors/skips; fresh backend codegen and the actual FFmpeg invalid-media test ran. Frontend CI also passed on the same PR. This JVM tier does not deploy/build a native Lambda or verify PowerShell/browser media delivery. The PR template records task/slice, compatibility, stack order, commands actually run, failed/skipped checks, and outstanding local reproduction. Deployed-native E2E remains SA-022/SA-023's later tier.
+CI does not cover a deployed native Lambda, the PowerShell queue bootstrap, or browser playback (SA-022, SA-023). Tests tagged `slow` or `pipeline` are excluded. The pull request template asks for the commands run and any outstanding local checks.
 
 ## Key files
 
@@ -604,10 +649,11 @@ PR #11 is merged. The first hosted Java CI run passed 76 backend and 19 Lambda t
 | `backend/src/main/java/.../video/VideoController.java` | `GET` / `POST` `/api/v1/videos`, `GET` signed stream URL |
 | `backend/src/main/java/.../video/VideoService.java` | Upload orchestration + dual `@SqsListener` handlers |
 | `backend/src/main/java/.../video/VideoRepository.java` | jOOQ insert, conditional `updateStatus`, and atomic `completeTranscode` |
+| `backend/src/main/java/.../video/ProcessingRetryService.java` | Creates a retry attempt and its outbox command |
+| `backend/src/main/java/.../video/dispatch/ProcessingOutboxDispatcher.java` | Sends outbox commands to the Lambda queue |
 | `backend/src/main/java/.../aws/AwsMessagingResources.java` | SNS topic and SQS queue names |
 | `backend/src/main/java/.../aws/S3UploadEventParser.java` | Parse SNS-wrapped S3 upload events |
 | `backend/src/main/java/.../video/model/VideoStatusUpdateRecord.java` | Lambda transcode-complete message DTO |
-| `backend/src/main/java/.../transcode/HlsTranscodeCommand.java` | Shared FFmpeg command for fMP4 HLS (`single_file`) |
 | `backend/src/main/java/.../aws/S3ObjectKeys.java` | Shared S3 key conventions (`index.m3u8`, `media.mp4`) |
 | `backend/src/main/java/.../aws/S3Service.java` | Presigned PUT (upload) and GET (HLS playlist) URLs |
 | `backend/src/main/java/.../aws/ResourceInitialize.java` | S3 bucket + CORS bootstrap on startup |
@@ -624,71 +670,16 @@ PR #11 is merged. The first hosted Java CI run passed 76 backend and 19 Lambda t
 | `frontend/src/shared/api/apiError.ts` | API error parsing for upload failures |
 | `frontend/vite.config.ts` | Vite, Tailwind, API proxy, Vitest |
 | `transcode-lambda/.../Transcoder.java` | SQS-triggered transcode function |
+| `transcode-lambda/.../coordination/ProcessingLeaseStore.java` | Execution leases and retained results |
 | `transcode-lambda/.../aws/S3UploadEventParser.java` | SNS-wrapped S3 upload event parsing (copy of backend) |
-| `transcode-lambda/.../transcode/HlsTranscodeCommand.java` | FFmpeg argument builder (copy of backend) |
+| `transcode-lambda/.../transcode/HlsTranscodeCommand.java` | FFmpeg argument builder |
+| `scripts/local/run.py` | One-command local runner behind `run-local.sh` / `run-local.ps1` |
 | `transcode-lambda/scripts/` | FFmpeg layer, WSL native build, Lambda ZIP package, Floci deploy |
 
 ## Documentation policy
 
-1. **Read** `docs/PROJECT.md` before significant work in this repo.
-2. **Update** `docs/PROJECT.md` when stack, architecture, APIs, setup, or status changes.
-3. **Append** every meaningful change to `docs/CHANGELOG.md` (date, summary, files touched).
-4. Enforced by Cursor rule: `.cursor/rules/project-documentation.mdc`.
-
-## Worker coordination foundation (SA-009 slice 1)
-
-`ProcessingLeaseStore` provides a conditional-write coordination primitive in the existing stream bucket at `_processing/{uploadId}/{attemptId}.json`. Initial creation uses `If-None-Match: *`; expired ownership replacement and durable result commit use `If-Match` against the observed ETag. Every claim gets a fresh execution ID. Busy/expired/lost ownership fails the invocation; it is never treated as completed work. A terminal result is retained for identical republication after restart, without redoing the work. Unknown/corrupt coordination or infrastructure errors fail closed.
-
-This first slice is the standalone foundation in PR #15. PR #16 wires it into Transcoder and changes new output paths as described below. Integration tests must prove competing acquisition, expiry/recovery, stale-owner fencing, durable result immutability and corrupt-state handling against pinned Floci before the next slice integrates it. The planned lease is 10 minutes, above the deployed 300-second Lambda timeout; no heartbeat or unbounded-runtime guarantee is claimed. The stacked integration isolates each execution's output path and only publishes the durable winner's result. PR #15 hosted CI passed 90 backend and 26 Lambda tests without failures/errors/skips, plus frontend tests/build. Clock skew, orphan artifact cleanup, deletion/retry coordination and real AWS conditional-write behavior remain separate verification concerns.
-
-### Fenced worker publication (SA-009 slice 2)
-
-New executions write `{uploadId}/attempts/{attemptId}/executions/{executionId}/media.mp4` followed by `index.m3u8`, with conditional creation on both. Each recovered claim gets a new execution ID, so an expired worker cannot overwrite its successor's files. Only a current, unexpired ETag owner can durably commit the exact result. Transient failures conditionally expire unfinished ownership; release cannot erase an already committed or replaced result. Process death recovers after the 10-minute lease expires. The native function timeout remains 300 seconds; no heartbeat/unbounded processing duration is supported.
-
-After commit, SQS failure fails the invocation. Redelivery reads/validates the retained result and republishes its identical body without downloading the source, rerunning FFmpeg, or rewriting output. Source/output/coordination errors do not become business failures. Nonzero FFmpeg exit retains a FAILED result before publication. Busy/lost ownership must not be acknowledged as success.
-
-Flyway V4 adds nullable `processing_attempts.playlist_key`. Version 2 success results can include `playlistKey`; backend validates the upload/attempt/canonical execution UUID layout and stores it atomically with settlement. Playback signs that active successful reference. Old rows and old messages without a reference retain `{uploadId}/index.m3u8`; no existing objects are moved. Relative media and the local generated-object read policy work at either depth. The public video list remains unchanged.
-
-Coordination documents are stored separately from generated media and are not granted anonymous read by the local HLS policy. Do not delete them to trigger processing retry: retained results are the delivery-deduplication boundary. Orphan files from abandoned executions, retention/deletion of coordination records, worker-start observations, durable retry dispatch and deletion coordination remain later slices. No exactly-once messaging or real-AWS IAM guarantee is claimed.
-
-PR #16 hosted CI passed 94 backend and 31 Lambda tests with zero failures/errors/skips, plus frontend tests/build. The synthetic-output recovery, actual Floci CAS, artifact selection and nested HTTP range cases passed.
-
-PRs #15 and #16 are merged. For runtime rollout, stop new uploads and let old worker invocations finish; restart/migrate the backend to V4 before rebuilding/redeploying Lambda. Follow [worker-publication.md](./worker-publication.md) for old/new playback and native duplicate-delivery acceptance. SQS-publication recovery and expired-claim takeover remain additional native acceptance scenarios. JVM integration uses real Floci storage with synthetic FFmpeg output plus the existing invalid-media native-process test; it does not deploy a native Lambda.
-
-### Explicit processing commands (SA-013 preparation)
-
-The Lambda queue accepts a direct JSON SQS body with `schemaVersion: 1`, `jobType: "TRANSCODE"`, `uploadId`, `attemptId`, and `sourceKey`. The source bucket remains configured by deployment. Source keys must match the video's existing flat sanitized upload prefix; there is no URL decoding of command keys. Unsupported/invalid direct commands fail the invocation and follow queue redrive, without acquiring a lease or reading source bytes. Malformed JSON also fails the invocation. Existing SNS-wrapped S3 notifications retain the initial `attemptId = uploadId`; they never infer a retry from current database state.
-
-The command's explicit attempt controls the coordination key, output prefix, and version 2 completion. Duplicate commands replay the retained outcome. This preparation exposes no retry API and emits no commands. A later transactionally persisted retry/outbox must create and dispatch the new identity; ready/active/missing-source and concurrent-click policies belong there. FAILED hashes remain reserved under the current unique constraint. Backend stale-attempt settlement guards remain in force. Registering reflection hints is not native execution proof.
-
-Before enabling retry dispatch, deploy the rebuilt native worker and send the shared command fixture through SQS for a disposable failed video, using its existing source and a fresh attempt UUID. Confirm retained result and output use that attempt, duplicate delivery does not rerun FFmpeg, and a delayed initial notification still uses the initial identity. The backend must ignore this unregistered test attempt's result. This is worker protocol acceptance, not an end-user retry flow.
-
-Exact Linux native probe commands: [processing-command-acceptance.md](./processing-command-acceptance.md).
-
-PR #18 hosted Java 25/Docker validation passed 97 backend and 37 Lambda tests with zero failures/errors/skips; frontend tests/build passed. Real-Floci storage tests verify retained explicit-attempt results across worker restart and isolation from a later initial notification. CI uses synthetic output for these recovery cases; deployed native command parsing remains the local checkpoint.
-
-## One-terminal application runner (SA-021 slice 1)
-
-Repository-root `run-local.sh` and `run-local.ps1` call one Python 3.10+ standard-library runner for Linux/Windows. It supplies fixed local child environment, starts existing DB/Floci Compose services, precreates demo buckets, invokes the existing container bootstrap, starts/migrates backend, builds Linux amd64 native Lambda in GraalVM 25 Docker when sources change, publishes layer/code through S3, verifies queue settings and mapping readiness, installs locked frontend dependencies, and supervises app processes/logs in ignored `.local-run/`. No host AWS CLI or GraalVM/WSL build shell is required. Existing bootstrap/CORS ownership remains; SA-020 is not declared complete.
-
-JDK 25+, supported Node, Python and Linux/x86_64 Docker are prerequisites. Existing worker mapping is paused/drained before code replacement. Ctrl+C stops owned app processes; explicit `down` stops infrastructure without volume/data removal. Cached native builds and existing FFmpeg layers speed later starts. New runner checks cover both entry points and lifecycle/deployment contracts on Linux/Windows; full native/browser acceptance remains local. See [local-run.md](./local-run.md) for one-command start, environment, logs, cache controls and recovery.
-
-PR #19 is stacked on PR #18. Hosted Linux/Windows runner CI passed all 16 tests per OS plus actual Bash/PowerShell entrypoint checks from paths with spaces. Stacked Java CI passed 97 backend and 37 Lambda tests without failures/errors/skips; frontend CI passed. The one-command full Docker/native/browser smoke remains local acceptance, distinct from those hosted checks.
-
-## Durable processing retry (SA-013)
-
-`POST /api/v1/videos/{uploadId}/processing-retries` returns 202 with uploadId, fresh attemptId and TRANSCODING_IN_PROGRESS after committing the retry. Only FAILED plus an existing original source is eligible; missing source/active/ready states are 409 `processing-not-retryable`, unknown video is 404. Row locking serializes competing requests; only one can create the active attempt. Source/hash/public video ID stay unchanged, including reserved failed-content hashes. Previous attempt history is retained. A lost 202 response followed by another request while active returns 409; list/history can reconcile it. A subsequent request after that attempt actually fails is a new intentional retry.
-
-Flyway V5 adds truthful QUEUED/queuedAt and a persisted outbox body atomically with video/attempt changes. Legacy queuedAt is unknown/null. QUEUED does not claim worker start. Outbox dispatch defaults to enabled every five seconds, at most ten sequential claims per pass. Each row uses DB-clock 60-second ownership and SKIP LOCKED; network calls occur outside DB transactions with ten-second bounds each. Token/deadline guards fence stale acknowledgements; failures back off 5s to 5m without turning an infrastructure outage into business FAILED. Crash after accepted SQS send can resend the identical body; the worker's native retained-result replay handles duplicates. Delivery observation does not mean processing completed. No outbox pruning, stall reconciliation or deletion flow yet.
-
-Use `streamapp.processing.dispatch.enabled=false` to pause dispatch; pending intent is retained. Test scheduling is disabled and tests explicitly drive dispatch. Deploy the V5 backend only with the PR #18 worker already deployed; PRs #18/#19 are merged. The user confirmed native explicit attempt identity, duplicate invocation replay/202 and unchanged retained result/artifacts/backend history for attempt 67cc2815-c800-4922-a8e4-9a5b0f30431c. Original-notification native replay is still unreported, not assumed from merger. Full end-to-end API retry remains a new local acceptance checkpoint.
-
-PR #21 hosted CI passed 105 backend and 37 Lambda tests with no failures/errors/skips, plus frontend and Linux/Windows runner checks. V1-to-V5 existing-data migration and real PostgreSQL/Floci retry, rollback, concurrent claims and SQS delivery recovery tests passed. This does not replace native API-to-worker-to-result acceptance.
-
-Non-initial PLAY_READY messages must include their validated attempt-scoped playlistKey; a missing key is ignored so retries cannot fall back to initial legacy output. Initial messages retain legacy compatibility. A dedicated regression covers rejection followed by valid settlement.
-
-### Processing retry UI
-
-Failed library items offer Retry processing as a distinct action from upload transfer retry. Per-video pending state blocks repeated clicks and server conflict details are shown. Accepted retries immediately enter processing; list/history are reconciled after success or ambiguous failure, with revision guards against stale list responses and disposal guards against late callbacks. No file bytes are reselected or uploaded. Local frontend verification passed 105 tests and production/type-check build. This UI is stacked on PR #21; follow [processing-retries.md](./processing-retries.md) for one-terminal native/browser acceptance before declaring the end-to-end feature complete.
-
-PR #22 hosted frontend CI passed all 105 tests and production/type-check build; stacked Java CI passed 105 backend and 37 Lambda tests with no failures/errors/skips, plus Linux/Windows runner checks. Native/browser API-to-outbox-to-worker acceptance remains the local checkpoint.
+1. **Read** the relevant sections of `docs/PROJECT.md` before significant work in this repo.
+2. **Update** `docs/PROJECT.md` when stack, architecture, APIs, or setup change. Edit the existing section to describe current behavior; do not append a section per task.
+3. **Append** every change to behavior, contracts, setup, or project documentation to `docs/CHANGELOG.md` (date, summary, files touched).
+4. **Keep history out of this file.** Put PR numbers, test counts, and rollout history in `CHANGELOG.md`, and planned work in `BACKLOG.md`.
+5. Agent instructions: [`CLAUDE.md`](../CLAUDE.md).
